@@ -10,6 +10,8 @@ import { type LockRequest, lockedFileSystem } from "../fs/locked-file-system";
 import { detectInstalledCommands } from "../terminal/agent-registry";
 import { areRuntimeProjectShortcutsEqual } from "./shortcut-utils";
 
+type RuntimeNonClineAgentId = Exclude<RuntimeAgentId, "cline">;
+
 interface RuntimeGlobalConfigFileShape {
 	selectedAgentId?: RuntimeAgentId;
 	selectedShortcutLabel?: string;
@@ -17,6 +19,7 @@ interface RuntimeGlobalConfigFileShape {
 	readyForReviewNotificationsEnabled?: boolean;
 	commitPromptTemplate?: string;
 	openPrPromptTemplate?: string;
+	agentModelDefaults?: Partial<Record<RuntimeNonClineAgentId, string>>;
 }
 
 interface RuntimeProjectConfigFileShape {
@@ -35,6 +38,7 @@ export interface RuntimeConfigState {
 	openPrPromptTemplate: string;
 	commitPromptTemplateDefault: string;
 	openPrPromptTemplateDefault: string;
+	agentModelDefaults?: Partial<Record<RuntimeNonClineAgentId, string>>;
 }
 
 export interface RuntimeConfigUpdateInput {
@@ -200,6 +204,35 @@ function hasOwnKey<T extends object>(value: T | null, key: keyof T): boolean {
 	return Object.hasOwn(value, key);
 }
 
+const NON_CLINE_AGENT_IDS: readonly RuntimeNonClineAgentId[] = [
+	"claude",
+	"codex",
+	"gemini",
+	"opencode",
+	"droid",
+	"kiro",
+];
+
+function normalizeAgentModelDefaults(value: unknown): Partial<Record<RuntimeNonClineAgentId, string>> | undefined {
+	if (!value || typeof value !== "object") {
+		return undefined;
+	}
+	const source = value as Record<string, unknown>;
+	const result: Partial<Record<RuntimeNonClineAgentId, string>> = {};
+	for (const agentId of NON_CLINE_AGENT_IDS) {
+		const raw = source[agentId];
+		if (typeof raw !== "string") {
+			continue;
+		}
+		const trimmed = raw.trim();
+		if (trimmed.length === 0) {
+			continue;
+		}
+		result[agentId] = trimmed;
+	}
+	return Object.keys(result).length > 0 ? result : undefined;
+}
+
 export function getRuntimeGlobalConfigPath(): string {
 	return join(getRuntimeHomePath(), CONFIG_FILENAME);
 }
@@ -291,6 +324,7 @@ function toRuntimeConfigState({
 		),
 		commitPromptTemplateDefault: DEFAULT_COMMIT_PROMPT_TEMPLATE,
 		openPrPromptTemplateDefault: DEFAULT_OPEN_PR_PROMPT_TEMPLATE,
+		agentModelDefaults: normalizeAgentModelDefaults(globalConfig?.agentModelDefaults),
 	};
 }
 

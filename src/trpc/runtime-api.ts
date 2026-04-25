@@ -14,7 +14,7 @@ import { isClineClearSlashCommand } from "../cline-sdk/cline-slash-commands";
 import type { ClineTaskSessionService } from "../cline-sdk/cline-task-session-service";
 import type { RuntimeConfigState } from "../config/runtime-config";
 import { updateGlobalRuntimeConfig, updateRuntimeConfig } from "../config/runtime-config";
-import type { RuntimeCommandRunResponse } from "../core/api-contract";
+import type { RuntimeAgentId, RuntimeCommandRunResponse } from "../core/api-contract";
 import {
 	parseClineAccountSwitchRequest,
 	parseClineAddProviderRequest,
@@ -61,6 +61,10 @@ export interface CreateRuntimeApiDependencies {
 	broadcastTaskChatCleared?: (workspaceId: string, taskId: string) => void;
 	bumpClineSessionContextVersion?: () => void;
 	prepareForStateReset?: () => Promise<void>;
+}
+
+function isNonClineAgent(id: RuntimeAgentId): id is Exclude<RuntimeAgentId, "cline"> {
+	return id !== "cline";
 }
 
 async function resolveExistingTaskCwdOrEnsure(options: {
@@ -210,6 +214,16 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 					}
 				}
 
+				// Gate on useClinePath, not effectiveAgentId — a non-Cline card whose
+				// persisted Cline session resurrects must NOT pipe the generic model into Cline.
+				// !isNonClineAgent is redundant for control flow (if effectiveAgentId === "cline",
+				// useClinePath is already true) but required for TS to narrow effectiveAgentId
+				// to Exclude<RuntimeAgentId, "cline"> in the indexed access below.
+				const resolvedModel =
+					useClinePath || !isNonClineAgent(effectiveAgentId)
+						? undefined
+						: (body.model ?? scopedRuntimeConfig.agentModelDefaults?.[effectiveAgentId]);
+
 				if (useClinePath) {
 					const hasTaskLevelClineSettingsOverride = body.clineSettings !== undefined;
 					const clineLaunchConfig = await clineProviderService.resolveLaunchConfig({
@@ -286,6 +300,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 					cols: body.cols,
 					rows: body.rows,
 					workspaceId: workspaceScope.workspaceId,
+					model: resolvedModel,
 				});
 
 				let nextSummary = summary;
