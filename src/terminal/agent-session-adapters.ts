@@ -37,6 +37,7 @@ export interface AgentAdapterLaunchInput {
 	resumeFromTrash?: boolean;
 	env?: Record<string, string | undefined>;
 	workspaceId?: string;
+	model?: string;
 }
 
 export type AgentOutputTransitionDetector = (

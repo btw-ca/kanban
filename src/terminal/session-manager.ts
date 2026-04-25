@@ -147,6 +147,8 @@ function isActiveState(state: RuntimeTaskSessionState): boolean {
 }
 
 function cloneStartTaskSessionRequest(request: StartTaskSessionRequest): StartTaskSessionRequest {
+	// Primitives ride the spread; do NOT enumerate fields — that would silently
+	// drop new primitives (e.g. model) from the auto-restart path below.
 	return {
 		...request,
 		args: [...request.args],
@@ -335,6 +337,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			resumeFromTrash: request.resumeFromTrash,
 			env: request.env,
 			workspaceId: request.workspaceId,
+			model: request.model,
 		});
 
 		const env = buildTerminalEnvironment(request.env, launch.env);
