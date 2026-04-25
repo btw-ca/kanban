@@ -26,10 +26,13 @@ import type {
 	RuntimeClineReasoningEffort,
 	RuntimeClineUpdateProviderResponse,
 	RuntimeConfigResponse,
+	RuntimeConfigSaveRequest,
 	RuntimeDebugResetAllStateResponse,
 	RuntimeFeaturebaseTokenResponse,
 	RuntimeProjectShortcut,
 } from "@/runtime/types";
+
+export type RuntimeAgentModelDefaultsInput = NonNullable<RuntimeConfigSaveRequest["agentModelDefaults"]>;
 
 export async function fetchRuntimeConfig(workspaceId: string | null): Promise<RuntimeConfigResponse> {
 	const trpcClient = getRuntimeTrpcClient(workspaceId);
@@ -46,6 +49,7 @@ export async function saveRuntimeConfig(
 		readyForReviewNotificationsEnabled?: boolean;
 		commitPromptTemplate?: string;
 		openPrPromptTemplate?: string;
+		agentModelDefaults?: RuntimeAgentModelDefaultsInput;
 	},
 ): Promise<RuntimeConfigResponse> {
 	const trpcClient = getRuntimeTrpcClient(workspaceId);

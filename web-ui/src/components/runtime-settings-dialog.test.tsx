@@ -79,9 +79,20 @@ const clineSetupSectionOnSavedRef = vi.hoisted(() => ({
 	onSaved: null as null | (() => void),
 }));
 
+const AGENT_LABEL_FIXTURES: Record<string, string> = {
+	cline: "Cline",
+	claude: "Claude Code",
+	codex: "OpenAI Codex",
+	gemini: "Gemini CLI",
+	opencode: "OpenCode",
+	droid: "Factory Droid",
+	kiro: "Kiro",
+};
+
 vi.mock("@runtime-agent-catalog", () => ({
 	getRuntimeAgentCatalogEntry: vi.fn((agentId: string) => ({
 		id: agentId,
+		label: AGENT_LABEL_FIXTURES[agentId] ?? agentId,
 		installUrl: null,
 		autonomousArgs: [],
 	})),
@@ -93,6 +104,15 @@ vi.mock("@runtime-agent-catalog", () => ({
 
 vi.mock("@runtime-shortcuts", () => ({
 	areRuntimeProjectShortcutsEqual: vi.fn(() => true),
+}));
+
+vi.mock("@/components/ui/tooltip", () => ({
+	Tooltip: ({ content, children }: { content?: ReactNode; children: ReactNode }) => (
+		<span data-testid="tooltip" data-tooltip-content={typeof content === "string" ? content : ""}>
+			{children}
+		</span>
+	),
+	TooltipProvider: ({ children }: { children: ReactNode }) => children,
 }));
 
 vi.mock("@/components/shared/cline-setup-section", () => ({
@@ -136,13 +156,15 @@ vi.mock("@/resize/layout-customizations", () => ({
 	}),
 }));
 
+const useRuntimeConfigSaveMock = vi.hoisted(() => vi.fn(async (_payload: unknown) => true));
+
 vi.mock("@/runtime/use-runtime-config", () => ({
 	useRuntimeConfig: (_open: boolean, _workspaceId: string | null, initialConfig?: RuntimeConfigResponse | null) => ({
 		config: initialConfig ?? null,
 		isLoading: false,
 		isSaving: false,
 		refresh: vi.fn(),
-		save: vi.fn(async () => true),
+		save: useRuntimeConfigSaveMock,
 	}),
 }));
 
@@ -158,6 +180,12 @@ vi.mock("@/utils/notification-permission", () => ({
 function findButtonByText(container: ParentNode, text: string): HTMLButtonElement | null {
 	return (Array.from(container.querySelectorAll("button")).find((button) => button.textContent?.trim() === text) ??
 		null) as HTMLButtonElement | null;
+}
+
+function setInputValue(input: HTMLInputElement, value: string): void {
+	const descriptor = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value");
+	descriptor?.set?.call(input, value);
+	input.dispatchEvent(new Event("input", { bubbles: true }));
 }
 
 function findButtonByAriaLabel(container: ParentNode, ariaLabel: string): HTMLButtonElement | null {
@@ -217,6 +245,8 @@ describe("RuntimeSettingsDialog", () => {
 
 	beforeEach(() => {
 		resetLayoutCustomizationsMock.mockReset();
+		useRuntimeConfigSaveMock.mockClear();
+		useRuntimeConfigSaveMock.mockImplementation(async () => true);
 		clineSetupSectionOnSavedRef.onSaved = null;
 		window.localStorage.clear();
 		document.documentElement.removeAttribute("data-theme");
@@ -364,6 +394,130 @@ describe("RuntimeSettingsDialog", () => {
 		expect(handleOpenChange).toHaveBeenCalledWith(false);
 		expect(window.localStorage.getItem("kanban.theme")).toBe("graphite");
 		expect(document.documentElement.getAttribute("data-theme")).toBe("graphite");
+	});
+
+	it("renders the Default models section with one row per non-Cline agent", async () => {
+		await act(async () => {
+			root.render(
+				<RuntimeSettingsDialog
+					open={true}
+					workspaceId={"workspace-1"}
+					initialConfig={savedClineOauthConfig}
+					onOpenChange={() => {}}
+				/>,
+			);
+		});
+
+		const sectionHeading = Array.from(document.body.querySelectorAll("h6")).find(
+			(heading) => heading.textContent?.trim() === "Default models",
+		);
+		expect(sectionHeading).toBeInstanceOf(HTMLHeadingElement);
+
+		const codexInput = document.querySelector('input[data-agent-id="codex"]') as HTMLInputElement | null;
+		const claudeInput = document.querySelector('input[data-agent-id="claude"]') as HTMLInputElement | null;
+		const geminiInput = document.querySelector('input[data-agent-id="gemini"]') as HTMLInputElement | null;
+		const opencodeInput = document.querySelector('input[data-agent-id="opencode"]') as HTMLInputElement | null;
+		const droidInput = document.querySelector('input[data-agent-id="droid"]') as HTMLInputElement | null;
+		const kiroInput = document.querySelector('input[data-agent-id="kiro"]') as HTMLInputElement | null;
+
+		expect(codexInput).toBeInstanceOf(HTMLInputElement);
+		expect(claudeInput).toBeInstanceOf(HTMLInputElement);
+		expect(geminiInput).toBeInstanceOf(HTMLInputElement);
+		expect(opencodeInput).toBeInstanceOf(HTMLInputElement);
+		expect(droidInput).toBeInstanceOf(HTMLInputElement);
+		expect(kiroInput).toBeInstanceOf(HTMLInputElement);
+
+		expect(codexInput?.getAttribute("placeholder")).toBe("e.g. gpt-5-codex");
+		expect(claudeInput?.getAttribute("placeholder")).toBe("e.g. sonnet");
+		expect(geminiInput?.getAttribute("placeholder")).toBe("e.g. gemini-2.5-flash");
+		expect(opencodeInput?.getAttribute("placeholder")).toBe("provider/model — e.g. anthropic/claude-sonnet-4-5");
+	});
+
+	it("wraps Droid and Kiro inputs in a focusable span with aria-disabled='true'", async () => {
+		await act(async () => {
+			root.render(
+				<RuntimeSettingsDialog
+					open={true}
+					workspaceId={"workspace-1"}
+					initialConfig={savedClineOauthConfig}
+					onOpenChange={() => {}}
+				/>,
+			);
+		});
+
+		for (const id of ["droid", "kiro"] as const) {
+			const input = document.querySelector(`input[data-agent-id="${id}"]`) as HTMLInputElement | null;
+			expect(input).toBeInstanceOf(HTMLInputElement);
+			expect(input?.disabled).toBe(true);
+			expect(input?.getAttribute("aria-disabled")).toBe("true");
+			const wrapper = input?.parentElement;
+			expect(wrapper?.tagName.toLowerCase()).toBe("span");
+			expect(wrapper?.getAttribute("tabindex")).toBe("0");
+		}
+	});
+
+	it("renders existing agentModelDefaults values, including disabled rows", async () => {
+		const config = {
+			...savedClineOauthConfig,
+			agentModelDefaults: { codex: "gpt-5-codex", droid: "stored-droid-value" },
+		} as unknown as RuntimeConfigResponse;
+		await act(async () => {
+			root.render(
+				<RuntimeSettingsDialog
+					open={true}
+					workspaceId={"workspace-1"}
+					initialConfig={config}
+					onOpenChange={() => {}}
+				/>,
+			);
+		});
+
+		const codexInput = document.querySelector('input[data-agent-id="codex"]') as HTMLInputElement | null;
+		const droidInput = document.querySelector('input[data-agent-id="droid"]') as HTMLInputElement | null;
+		expect(codexInput?.value).toBe("gpt-5-codex");
+		expect(droidInput?.value).toBe("stored-droid-value");
+	});
+
+	it("submits agentModelDefaults map on save and omits cleared rows", async () => {
+		const config = {
+			...savedClineOauthConfig,
+			agentModelDefaults: { codex: "old-codex" },
+		} as unknown as RuntimeConfigResponse;
+		await act(async () => {
+			root.render(
+				<RuntimeSettingsDialog
+					open={true}
+					workspaceId={"workspace-1"}
+					initialConfig={config}
+					onOpenChange={() => {}}
+				/>,
+			);
+		});
+
+		const codexInput = document.querySelector('input[data-agent-id="codex"]') as HTMLInputElement | null;
+		const claudeInput = document.querySelector('input[data-agent-id="claude"]') as HTMLInputElement | null;
+		expect(codexInput).toBeInstanceOf(HTMLInputElement);
+		expect(claudeInput).toBeInstanceOf(HTMLInputElement);
+
+		await act(async () => {
+			setInputValue(codexInput!, "");
+		});
+		await act(async () => {
+			setInputValue(claudeInput!, "sonnet");
+		});
+
+		const saveButton = findButtonByText(document.body, "Save");
+		expect(saveButton?.disabled).toBe(false);
+
+		await act(async () => {
+			saveButton?.click();
+		});
+
+		expect(useRuntimeConfigSaveMock).toHaveBeenCalledTimes(1);
+		const submittedPayload = useRuntimeConfigSaveMock.mock.calls[0]?.[0] as
+			| { agentModelDefaults?: Record<string, string> }
+			| undefined;
+		expect(submittedPayload?.agentModelDefaults).toEqual({ claude: "sonnet" });
 	});
 
 	it("forwards cline setup saves to the dialog onSaved callback", async () => {
