@@ -61,7 +61,7 @@ export const AGENT_MODEL_ROW_SPECS: Record<NonClineRuntimeAgentId, AgentModelRow
 	},
 };
 
-function isNonClineAgentId(id: RuntimeAgentId | null | undefined): id is NonClineRuntimeAgentId {
+export function isNonClineAgentId(id: RuntimeAgentId | null | undefined): id is NonClineRuntimeAgentId {
 	return id !== null && id !== undefined && id !== "cline";
 }
 

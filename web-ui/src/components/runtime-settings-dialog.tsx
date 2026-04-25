@@ -33,7 +33,11 @@ import {
 	type RuntimeShortcutIconOption,
 	type RuntimeShortcutPickerIconId,
 } from "@/components/shared/runtime-shortcut-icons";
-import { AGENT_MODEL_ROW_SPECS, type NonClineRuntimeAgentId } from "@/components/task-agent-model-picker";
+import {
+	AGENT_MODEL_ROW_SPECS,
+	isNonClineAgentId,
+	type NonClineRuntimeAgentId,
+} from "@/components/task-agent-model-picker";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
 import { Dialog, DialogFooter, DialogHeader } from "@/components/ui/dialog";
@@ -944,32 +948,28 @@ export function RuntimeSettingsDialog({
 						</p>
 					</div>
 
-					{/* ---- Default models (non-Cline) ---- */}
-					<div className="rounded-lg border border-border bg-surface-0 px-4 py-3 mb-4">
-						<h6 className="text-[12px] font-semibold uppercase tracking-wider text-text-secondary m-0 mb-1">
-							Default models
-						</h6>
-						<p className="text-text-secondary text-[13px] mt-0 mb-3">
-							Used for non-Cline agents when a card doesn't override the model. Cline uses its dedicated
-							provider/model picker.
-						</p>
-						<div className="flex flex-col gap-2">
-							{NON_CLINE_AGENT_ROW_IDS.map((agentId) => (
-								<AgentModelDefaultRow
-									key={agentId}
-									agentId={agentId}
-									value={agentModelDefaultsDraft[agentId] ?? ""}
-									disabledByControls={controlsDisabled}
-									onChange={(nextValue) => {
-										setAgentModelDefaultsDraft((current) => ({
-											...current,
-											[agentId]: nextValue,
-										}));
-									}}
-								/>
-							))}
+					{/* ---- Default model for the currently selected non-Cline agent ---- */}
+					{isNonClineAgentId(selectedAgentId) ? (
+						<div className="rounded-lg border border-border bg-surface-0 px-4 py-3 mb-4">
+							<h6 className="text-[12px] font-semibold uppercase tracking-wider text-text-secondary m-0 mb-1">
+								Default model
+							</h6>
+							<p className="text-text-secondary text-[13px] mt-0 mb-3">
+								Used when a card doesn't override the model.
+							</p>
+							<AgentModelDefaultRow
+								agentId={selectedAgentId}
+								value={agentModelDefaultsDraft[selectedAgentId] ?? ""}
+								disabledByControls={controlsDisabled}
+								onChange={(nextValue) => {
+									setAgentModelDefaultsDraft((current) => ({
+										...current,
+										[selectedAgentId]: nextValue,
+									}));
+								}}
+							/>
 						</div>
-					</div>
+					) : null}
 
 					{/* ---- Cline ---- */}
 					{selectedAgentId === "cline" ? (

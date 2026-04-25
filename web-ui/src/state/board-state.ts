@@ -27,6 +27,7 @@ export interface TaskDraft {
 	images?: TaskImage[];
 	agentId?: RuntimeAgentId;
 	clineSettings?: RuntimeTaskClineSettings;
+	model?: string;
 	baseRef: string;
 }
 
@@ -346,6 +347,7 @@ export function addTaskToColumnWithResult(
 			images: draft.images,
 			agentId: draft.agentId,
 			clineSettings: draft.clineSettings,
+			model: draft.model,
 			baseRef: draft.baseRef,
 		},
 		createBrowserUuid,
@@ -544,6 +546,7 @@ export function updateTask(board: BoardData, taskId: string, draft: TaskDraft): 
 							: undefined,
 				agentId: draft.agentId,
 				clineSettings: draft.clineSettings,
+				model: draft.model,
 				baseRef,
 				updatedAt: Date.now(),
 			};

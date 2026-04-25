@@ -49,6 +49,7 @@ export interface RuntimeConfigUpdateInput {
 	shortcuts?: RuntimeProjectShortcut[];
 	commitPromptTemplate?: string;
 	openPrPromptTemplate?: string;
+	agentModelDefaults?: Partial<Record<RuntimeNonClineAgentId, string>>;
 }
 
 const RUNTIME_HOME_PARENT_DIR = ".cline";
@@ -233,6 +234,18 @@ function normalizeAgentModelDefaults(value: unknown): Partial<Record<RuntimeNonC
 	return Object.keys(result).length > 0 ? result : undefined;
 }
 
+function areAgentModelDefaultsEqual(
+	a: Partial<Record<RuntimeNonClineAgentId, string>> | undefined,
+	b: Partial<Record<RuntimeNonClineAgentId, string>> | undefined,
+): boolean {
+	for (const agentId of NON_CLINE_AGENT_IDS) {
+		if ((a?.[agentId] ?? "") !== (b?.[agentId] ?? "")) {
+			return false;
+		}
+	}
+	return true;
+}
+
 export function getRuntimeGlobalConfigPath(): string {
 	return join(getRuntimeHomePath(), CONFIG_FILENAME);
 }
@@ -346,6 +359,7 @@ async function writeRuntimeGlobalConfigFile(
 		readyForReviewNotificationsEnabled?: boolean;
 		commitPromptTemplate?: string;
 		openPrPromptTemplate?: string;
+		agentModelDefaults?: Partial<Record<RuntimeNonClineAgentId, string>>;
 	},
 ): Promise<void> {
 	const existing = await readRuntimeConfigFile<RuntimeGlobalConfigFileShape>(configPath);
@@ -407,6 +421,15 @@ async function writeRuntimeGlobalConfigFile(
 	}
 	if (hasOwnKey(existing, "openPrPromptTemplate") || openPrPromptTemplate !== DEFAULT_OPEN_PR_PROMPT_TEMPLATE) {
 		payload.openPrPromptTemplate = openPrPromptTemplate;
+	}
+	const normalizedAgentModelDefaults =
+		config.agentModelDefaults === undefined
+			? hasOwnKey(existing, "agentModelDefaults")
+				? normalizeAgentModelDefaults(existing?.agentModelDefaults)
+				: undefined
+			: normalizeAgentModelDefaults(config.agentModelDefaults);
+	if (normalizedAgentModelDefaults !== undefined) {
+		payload.agentModelDefaults = normalizedAgentModelDefaults;
 	}
 
 	await lockedFileSystem.writeJsonFileAtomic(configPath, payload, {
@@ -490,6 +513,7 @@ function createRuntimeConfigStateFromValues(input: {
 	shortcuts: RuntimeProjectShortcut[];
 	commitPromptTemplate: string;
 	openPrPromptTemplate: string;
+	agentModelDefaults?: Partial<Record<RuntimeNonClineAgentId, string>>;
 }): RuntimeConfigState {
 	return {
 		globalConfigPath: input.globalConfigPath,
@@ -509,6 +533,7 @@ function createRuntimeConfigStateFromValues(input: {
 		openPrPromptTemplate: normalizePromptTemplate(input.openPrPromptTemplate, DEFAULT_OPEN_PR_PROMPT_TEMPLATE),
 		commitPromptTemplateDefault: DEFAULT_COMMIT_PROMPT_TEMPLATE,
 		openPrPromptTemplateDefault: DEFAULT_OPEN_PR_PROMPT_TEMPLATE,
+		agentModelDefaults: normalizeAgentModelDefaults(input.agentModelDefaults),
 	};
 }
 
@@ -523,6 +548,7 @@ export function toGlobalRuntimeConfigState(current: RuntimeConfigState): Runtime
 		shortcuts: [],
 		commitPromptTemplate: current.commitPromptTemplate,
 		openPrPromptTemplate: current.openPrPromptTemplate,
+		agentModelDefaults: current.agentModelDefaults,
 	});
 }
 
@@ -558,6 +584,7 @@ export async function saveRuntimeConfig(
 		shortcuts: RuntimeProjectShortcut[];
 		commitPromptTemplate: string;
 		openPrPromptTemplate: string;
+		agentModelDefaults?: Partial<Record<RuntimeNonClineAgentId, string>>;
 	},
 ): Promise<RuntimeConfigState> {
 	const { globalConfigPath, projectConfigPath } = resolveRuntimeConfigPaths(cwd);
@@ -569,6 +596,7 @@ export async function saveRuntimeConfig(
 			readyForReviewNotificationsEnabled: config.readyForReviewNotificationsEnabled,
 			commitPromptTemplate: config.commitPromptTemplate,
 			openPrPromptTemplate: config.openPrPromptTemplate,
+			agentModelDefaults: config.agentModelDefaults,
 		});
 		await writeRuntimeProjectConfigFile(projectConfigPath, { shortcuts: config.shortcuts });
 		return createRuntimeConfigStateFromValues({
@@ -581,6 +609,7 @@ export async function saveRuntimeConfig(
 			shortcuts: config.shortcuts,
 			commitPromptTemplate: config.commitPromptTemplate,
 			openPrPromptTemplate: config.openPrPromptTemplate,
+			agentModelDefaults: config.agentModelDefaults,
 		});
 	});
 }
@@ -602,6 +631,7 @@ export async function updateRuntimeConfig(cwd: string, updates: RuntimeConfigUpd
 			shortcuts: projectConfigPath ? (updates.shortcuts ?? current.shortcuts) : current.shortcuts,
 			commitPromptTemplate: updates.commitPromptTemplate ?? current.commitPromptTemplate,
 			openPrPromptTemplate: updates.openPrPromptTemplate ?? current.openPrPromptTemplate,
+			agentModelDefaults: updates.agentModelDefaults ?? current.agentModelDefaults,
 		};
 
 		const hasChanges =
@@ -611,7 +641,8 @@ export async function updateRuntimeConfig(cwd: string, updates: RuntimeConfigUpd
 			nextConfig.readyForReviewNotificationsEnabled !== current.readyForReviewNotificationsEnabled ||
 			nextConfig.commitPromptTemplate !== current.commitPromptTemplate ||
 			nextConfig.openPrPromptTemplate !== current.openPrPromptTemplate ||
-			!areRuntimeProjectShortcutsEqual(nextConfig.shortcuts, current.shortcuts);
+			!areRuntimeProjectShortcutsEqual(nextConfig.shortcuts, current.shortcuts) ||
+			!areAgentModelDefaultsEqual(nextConfig.agentModelDefaults, current.agentModelDefaults);
 
 		if (!hasChanges) {
 			return current;
@@ -624,6 +655,7 @@ export async function updateRuntimeConfig(cwd: string, updates: RuntimeConfigUpd
 			readyForReviewNotificationsEnabled: nextConfig.readyForReviewNotificationsEnabled,
 			commitPromptTemplate: nextConfig.commitPromptTemplate,
 			openPrPromptTemplate: nextConfig.openPrPromptTemplate,
+			agentModelDefaults: nextConfig.agentModelDefaults,
 		});
 		await writeRuntimeProjectConfigFile(projectConfigPath, {
 			shortcuts: nextConfig.shortcuts,
@@ -638,6 +670,7 @@ export async function updateRuntimeConfig(cwd: string, updates: RuntimeConfigUpd
 			shortcuts: nextConfig.shortcuts,
 			commitPromptTemplate: nextConfig.commitPromptTemplate,
 			openPrPromptTemplate: nextConfig.openPrPromptTemplate,
+			agentModelDefaults: nextConfig.agentModelDefaults,
 		});
 	});
 }
@@ -667,6 +700,7 @@ export async function updateGlobalRuntimeConfig(
 				shortcuts: current.shortcuts,
 				commitPromptTemplate: updates.commitPromptTemplate ?? current.commitPromptTemplate,
 				openPrPromptTemplate: updates.openPrPromptTemplate ?? current.openPrPromptTemplate,
+				agentModelDefaults: updates.agentModelDefaults ?? current.agentModelDefaults,
 			};
 
 			const hasChanges =
@@ -675,7 +709,8 @@ export async function updateGlobalRuntimeConfig(
 				nextConfig.agentAutonomousModeEnabled !== current.agentAutonomousModeEnabled ||
 				nextConfig.readyForReviewNotificationsEnabled !== current.readyForReviewNotificationsEnabled ||
 				nextConfig.commitPromptTemplate !== current.commitPromptTemplate ||
-				nextConfig.openPrPromptTemplate !== current.openPrPromptTemplate;
+				nextConfig.openPrPromptTemplate !== current.openPrPromptTemplate ||
+				!areAgentModelDefaultsEqual(nextConfig.agentModelDefaults, current.agentModelDefaults);
 
 			if (!hasChanges) {
 				return current;
@@ -688,6 +723,7 @@ export async function updateGlobalRuntimeConfig(
 				readyForReviewNotificationsEnabled: nextConfig.readyForReviewNotificationsEnabled,
 				commitPromptTemplate: nextConfig.commitPromptTemplate,
 				openPrPromptTemplate: nextConfig.openPrPromptTemplate,
+				agentModelDefaults: nextConfig.agentModelDefaults,
 			});
 
 			return createRuntimeConfigStateFromValues({
@@ -700,6 +736,7 @@ export async function updateGlobalRuntimeConfig(
 				shortcuts: nextConfig.shortcuts,
 				commitPromptTemplate: nextConfig.commitPromptTemplate,
 				openPrPromptTemplate: nextConfig.openPrPromptTemplate,
+				agentModelDefaults: nextConfig.agentModelDefaults,
 			});
 		},
 	);
