@@ -52,6 +52,7 @@ export interface BoardCard {
 	images?: TaskImage[];
 	agentId?: RuntimeAgentId;
 	clineSettings?: RuntimeTaskClineSettings;
+	model?: string;
 	baseRef: string;
 	createdAt: number;
 	updatedAt: number;

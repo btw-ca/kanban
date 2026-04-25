@@ -74,6 +74,28 @@ export type RuntimeSlashCommandsResponse = z.infer<typeof runtimeSlashCommandsRe
 export const runtimeAgentIdSchema = z.enum(["claude", "codex", "gemini", "opencode", "droid", "kiro", "cline"]);
 export type RuntimeAgentId = z.infer<typeof runtimeAgentIdSchema>;
 
+const optionalNonEmptyString = z
+	.preprocess(
+		(v) => (typeof v === "string" && v.trim() === "" ? undefined : v),
+		z.string().trim().min(1).max(200).optional(),
+	)
+	.optional();
+
+// Closed strict shape keyed on non-Cline RuntimeAgentId literals. Downgrade-incompatibility note:
+// a newer Kanban writing {newAgent: "x"} would cause an older Kanban reading the file to strict-reject;
+// if downgrade-tolerance later required, switch to .passthrough() + .partial() at the type layer.
+const runtimeAgentModelDefaultsSchema = z
+	.object({
+		codex: optionalNonEmptyString,
+		claude: optionalNonEmptyString,
+		opencode: optionalNonEmptyString,
+		gemini: optionalNonEmptyString,
+		droid: optionalNonEmptyString,
+		kiro: optionalNonEmptyString,
+	})
+	.strict()
+	.optional();
+
 export const runtimeBoardColumnIdSchema = z.enum(["backlog", "in_progress", "review", "trash"]);
 export type RuntimeBoardColumnId = z.infer<typeof runtimeBoardColumnIdSchema>;
 
@@ -135,6 +157,7 @@ export const runtimeBoardCardSchema = z
 		clineProviderId: z.string().optional(),
 		clineModelId: z.string().optional(),
 		clineReasoningEffort: runtimeLegacyTaskClineReasoningEffortSchema.optional(),
+		model: optionalNonEmptyString,
 		baseRef: z.string(),
 		createdAt: z.number(),
 		updatedAt: z.number(),
@@ -923,6 +946,7 @@ export const runtimeConfigResponseSchema = z.object({
 	openPrPromptTemplate: z.string(),
 	commitPromptTemplateDefault: z.string(),
 	openPrPromptTemplateDefault: z.string(),
+	agentModelDefaults: runtimeAgentModelDefaultsSchema,
 });
 export type RuntimeConfigResponse = z.infer<typeof runtimeConfigResponseSchema>;
 
@@ -934,6 +958,7 @@ export const runtimeConfigSaveRequestSchema = z.object({
 	readyForReviewNotificationsEnabled: z.boolean().optional(),
 	commitPromptTemplate: z.string().optional(),
 	openPrPromptTemplate: z.string().optional(),
+	agentModelDefaults: runtimeAgentModelDefaultsSchema,
 });
 export type RuntimeConfigSaveRequest = z.infer<typeof runtimeConfigSaveRequestSchema>;
 
@@ -951,6 +976,7 @@ export const runtimeTaskSessionStartRequestSchema = z.object({
 	rows: z.number().int().positive().optional(),
 	agentId: runtimeAgentIdSchema.optional(),
 	clineSettings: runtimeTaskClineSettingsSchema.optional(),
+	model: optionalNonEmptyString,
 });
 export type RuntimeTaskSessionStartRequest = z.infer<typeof runtimeTaskSessionStartRequestSchema>;
 
