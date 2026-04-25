@@ -220,6 +220,12 @@ function buildTaskClineSettingsForUpdate(
 	return nextSettings;
 }
 
+const MODEL_ON_CLINE_EXPLICIT_ERROR = "--model is not supported for the Cline agent — use --cline-model instead.";
+
+function modelOnClineImplicitError(taskId: string): string {
+	return `Task "${taskId}" uses the Cline agent; --model is not supported — use --cline-model instead.`;
+}
+
 function resolveTaskCommandTarget(input: TaskCommandTarget, commandName: string): ResolvedTaskCommandTarget {
 	const taskId = input.taskId?.trim();
 	const column = input.column;
@@ -350,6 +356,7 @@ function formatTaskRecord(
 		autoReviewMode: task.autoReviewMode ?? "commit",
 		...(task.agentId ? { agentId: task.agentId } : {}),
 		...formatTaskClineSettings(task.clineSettings),
+		...(task.model !== undefined ? { model: task.model } : {}),
 		createdAt: task.createdAt,
 		updatedAt: task.updatedAt,
 		session: session
@@ -480,10 +487,24 @@ async function createTask(input: {
 	autoReviewMode?: "commit" | "pr" | "move_to_trash";
 	agentId?: RuntimeAgentId;
 	clineSettings?: RuntimeTaskClineSettings;
+	model?: string;
 }): Promise<JsonRecord> {
 	const workspaceRepoPath = await resolveWorkspaceRepoPath(input.projectPath, input.cwd);
 	const workspaceId = await ensureRuntimeWorkspace(workspaceRepoPath);
 	const runtimeClient = createRuntimeTrpcClient(workspaceId);
+
+	if (input.model !== undefined) {
+		if (input.agentId === "cline") {
+			throw new Error(MODEL_ON_CLINE_EXPLICIT_ERROR);
+		}
+		if (input.agentId === undefined) {
+			const config = await runtimeClient.runtime.getConfig.query();
+			if (config.selectedAgentId === "cline") {
+				throw new Error(MODEL_ON_CLINE_EXPLICIT_ERROR);
+			}
+		}
+	}
+
 	const created = await updateRuntimeWorkspaceState(runtimeClient, workspaceRepoPath, (state) => {
 		const resolvedBaseRef = (input.baseRef ?? "").trim() || resolveTaskBaseRef(state);
 		if (!resolvedBaseRef) {
@@ -500,6 +521,7 @@ async function createTask(input: {
 				autoReviewMode: input.autoReviewMode,
 				agentId: input.agentId,
 				clineSettings: input.clineSettings,
+				model: input.model,
 				baseRef: resolvedBaseRef,
 			},
 			() => globalThis.crypto.randomUUID(),
@@ -524,6 +546,7 @@ async function createTask(input: {
 			autoReviewMode: created.autoReviewMode ?? "commit",
 			...(created.agentId ? { agentId: created.agentId } : {}),
 			...formatTaskClineSettings(created.clineSettings),
+			...(created.model !== undefined ? { model: created.model } : {}),
 		},
 	};
 }
@@ -542,6 +565,7 @@ async function updateTaskCommand(input: {
 	clineProviderId?: string | null;
 	clineModelId?: string | null;
 	clineReasoningEffort?: ParsedTaskClineReasoningEffort;
+	model?: string | null;
 }): Promise<JsonRecord> {
 	if (
 		input.title === undefined &&
@@ -553,7 +577,8 @@ async function updateTaskCommand(input: {
 		input.agentId === undefined &&
 		input.clineProviderId === undefined &&
 		input.clineModelId === undefined &&
-		input.clineReasoningEffort === undefined
+		input.clineReasoningEffort === undefined &&
+		input.model === undefined
 	) {
 		throw new Error("task update requires at least one field to change.");
 	}
@@ -561,11 +586,33 @@ async function updateTaskCommand(input: {
 	const workspaceRepoPath = await resolveWorkspaceRepoPath(input.projectPath, input.cwd);
 	const workspaceId = await ensureRuntimeWorkspace(workspaceRepoPath);
 	const runtimeClient = createRuntimeTrpcClient(workspaceId);
+
+	if (input.model !== undefined && input.agentId === "cline") {
+		throw new Error(MODEL_ON_CLINE_EXPLICIT_ERROR);
+	}
+
+	let selectedAgentId: RuntimeAgentId | undefined;
+	if (input.model !== undefined) {
+		const config = await runtimeClient.runtime.getConfig.query();
+		selectedAgentId = config.selectedAgentId;
+	}
+
 	const updated = await updateRuntimeWorkspaceState(runtimeClient, workspaceRepoPath, (runtimeState) => {
 		const taskRecord = findTaskRecord(runtimeState, input.taskId);
 		if (!taskRecord) {
 			throw new Error(`Task "${input.taskId}" was not found in workspace ${workspaceRepoPath}.`);
 		}
+
+		if (input.model !== undefined && selectedAgentId !== undefined) {
+			const explicitNonCline = input.agentId !== undefined && input.agentId !== null;
+			if (!explicitNonCline) {
+				const effectiveAgentId = taskRecord.task.agentId ?? selectedAgentId;
+				if (effectiveAgentId === "cline") {
+					throw new Error(modelOnClineImplicitError(input.taskId));
+				}
+			}
+		}
+
 		const nextTaskClineSettings = buildTaskClineSettingsForUpdate(taskRecord.task.clineSettings, {
 			providerId: input.clineProviderId,
 			modelId: input.clineModelId,
@@ -581,6 +628,7 @@ async function updateTaskCommand(input: {
 			autoReviewMode: input.autoReviewMode ?? taskRecord.task.autoReviewMode ?? "commit",
 			agentId: input.agentId,
 			clineSettings: nextTaskClineSettings,
+			model: input.model,
 		});
 		if (!updatedTask.updated || !updatedTask.task) {
 			throw new Error(`Task "${input.taskId}" could not be updated.`);
@@ -709,6 +757,7 @@ async function startTask(input: { cwd: string; taskId: string; projectPath?: str
 			baseRef: task.baseRef,
 			agentId: task.agentId,
 			clineSettings: task.clineSettings,
+			model: task.model,
 		});
 		if (!started.ok || !started.summary) {
 			throw new Error(started.error ?? "Could not start task session.");
@@ -1131,6 +1180,10 @@ export function registerTaskCommand(program: Command): void {
 			"--cline-reasoning-effort <level>",
 			"Cline reasoning effort override: default | low | medium | high | xhigh.",
 		)
+		.option(
+			"--model <id>",
+			'Model override for non-Cline agents (e.g. gpt-5-codex). For Cline, use --cline-model. Use "default" to fall back to the agent default.',
+		)
 		.action(
 			async (options: {
 				title?: string;
@@ -1144,6 +1197,7 @@ export function registerTaskCommand(program: Command): void {
 				clineProvider?: string;
 				clineModel?: string;
 				clineReasoningEffort?: string;
+				model?: string;
 			}) => {
 				await runTaskCommand(
 					async () =>
@@ -1162,6 +1216,7 @@ export function registerTaskCommand(program: Command): void {
 								modelId: parseOptionalStringOrDefault(options.clineModel) ?? undefined,
 								reasoningEffort: parseTaskClineReasoningEffort(options.clineReasoningEffort),
 							}),
+							model: parseOptionalStringOrDefault(options.model) ?? undefined,
 						}),
 				);
 			},
@@ -1191,6 +1246,10 @@ export function registerTaskCommand(program: Command): void {
 			"--cline-reasoning-effort <level>",
 			'Cline reasoning effort override: default | low | medium | high | xhigh. Use "inherit" to clear.',
 		)
+		.option(
+			"--model <id>",
+			'Model override for non-Cline agents (e.g. gpt-5-codex). For Cline, use --cline-model. Use "default" to clear.',
+		)
 		.action(
 			async (options: {
 				taskId: string;
@@ -1205,6 +1264,7 @@ export function registerTaskCommand(program: Command): void {
 				clineProvider?: string;
 				clineModel?: string;
 				clineReasoningEffort?: string;
+				model?: string;
 			}) => {
 				await runTaskCommand(
 					async () =>
@@ -1222,6 +1282,7 @@ export function registerTaskCommand(program: Command): void {
 							clineProviderId: parseOptionalStringOrDefault(options.clineProvider),
 							clineModelId: parseOptionalStringOrDefault(options.clineModel),
 							clineReasoningEffort: parseTaskClineReasoningEffort(options.clineReasoningEffort),
+							model: parseOptionalStringOrDefault(options.model),
 						}),
 				);
 			},

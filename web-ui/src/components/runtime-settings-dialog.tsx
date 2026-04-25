@@ -33,10 +33,16 @@ import {
 	type RuntimeShortcutIconOption,
 	type RuntimeShortcutPickerIconId,
 } from "@/components/shared/runtime-shortcut-icons";
+import {
+	AGENT_MODEL_ROW_SPECS,
+	isNonClineAgentId,
+	type NonClineRuntimeAgentId,
+} from "@/components/task-agent-model-picker";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
 import { Dialog, DialogFooter, DialogHeader } from "@/components/ui/dialog";
 import { NativeSelect } from "@/components/ui/native-select";
+import { Tooltip } from "@/components/ui/tooltip";
 import { TASK_GIT_BASE_REF_PROMPT_VARIABLE, type TaskGitAction } from "@/git-actions/build-task-git-action-prompt";
 import { useRuntimeSettingsClineController } from "@/hooks/use-runtime-settings-cline-controller";
 import { useRuntimeSettingsClineMcpController } from "@/hooks/use-runtime-settings-cline-mcp-controller";
@@ -85,6 +91,58 @@ function normalizeTemplateForComparison(value: string): string {
 	return value.replaceAll("\r\n", "\n").trim();
 }
 
+function readAgentModelDefaultsFromConfig(
+	config: RuntimeConfigResponse | null,
+): Partial<Record<NonClineRuntimeAgentId, string>> {
+	const source = config?.agentModelDefaults;
+	if (!source) {
+		return {};
+	}
+	const draft: Partial<Record<NonClineRuntimeAgentId, string>> = {};
+	for (const id of NON_CLINE_AGENT_ROW_IDS) {
+		const value = source[id];
+		if (typeof value === "string" && value.length > 0) {
+			draft[id] = value;
+		}
+	}
+	return draft;
+}
+
+function buildAgentModelDefaultsPayload(
+	draft: Partial<Record<NonClineRuntimeAgentId, string>>,
+): Partial<Record<NonClineRuntimeAgentId, string>> {
+	// Per T3 spec: writer replaces agentModelDefaults wholesale, so cleared rows
+	// are realized by omitting them from the submitted map (no inner-key diffing
+	// in the writer). Whitespace-only values collapse to undefined at the schema
+	// layer (optionalNonEmptyString) but we trim here to keep the wire payload
+	// tight and avoid round-tripping leading/trailing whitespace.
+	const payload: Partial<Record<NonClineRuntimeAgentId, string>> = {};
+	for (const id of NON_CLINE_AGENT_ROW_IDS) {
+		const value = draft[id];
+		if (typeof value === "string") {
+			const trimmed = value.trim();
+			if (trimmed.length > 0) {
+				payload[id] = trimmed;
+			}
+		}
+	}
+	return payload;
+}
+
+function areAgentModelDefaultsEqual(
+	a: Partial<Record<NonClineRuntimeAgentId, string>>,
+	b: Partial<Record<NonClineRuntimeAgentId, string>>,
+): boolean {
+	for (const id of NON_CLINE_AGENT_ROW_IDS) {
+		const aValue = a[id]?.trim() ?? "";
+		const bValue = b[id]?.trim() ?? "";
+		if (aValue !== bValue) {
+			return false;
+		}
+	}
+	return true;
+}
+
 const GIT_PROMPT_VARIANT_OPTIONS: Array<{ value: TaskGitAction; label: string }> = [
 	{ value: "commit", label: "Commit" },
 	{ value: "pr", label: "Make PR" },
@@ -93,6 +151,12 @@ const GIT_PROMPT_VARIANT_OPTIONS: Array<{ value: TaskGitAction; label: string }>
 export type RuntimeSettingsSection = "shortcuts";
 
 const SETTINGS_AGENT_ORDER: readonly RuntimeAgentId[] = ["cline", "claude", "codex", "droid", "kiro"];
+
+// Adding a new non-Cline RuntimeAgentId forces a compile error in
+// AGENT_MODEL_ROW_SPECS (Record<NonClineRuntimeAgentId, ...>), which is the
+// single source of truth for the dialog row metadata. The new id then surfaces
+// here automatically — Object.keys preserves the picker's insertion order.
+const NON_CLINE_AGENT_ROW_IDS = Object.keys(AGENT_MODEL_ROW_SPECS) as NonClineRuntimeAgentId[];
 
 type SettingsNavId = "general" | "cline" | "git-prompts" | "notifications" | "appearance" | "project";
 
@@ -217,6 +281,63 @@ function AgentRow({
 					Install
 				</Button>
 			) : null}
+		</div>
+	);
+}
+
+function AgentModelDefaultRow({
+	agentId,
+	value,
+	disabledByControls,
+	onChange,
+}: {
+	agentId: NonClineRuntimeAgentId;
+	value: string;
+	disabledByControls: boolean;
+	onChange: (next: string) => void;
+}): React.ReactElement {
+	const spec = AGENT_MODEL_ROW_SPECS[agentId];
+	const catalogEntry = getRuntimeAgentCatalogEntry(agentId);
+	const label = catalogEntry?.label ?? agentId;
+	const inputId = `runtime-settings-default-model-${agentId}`;
+	// Disabled state means "the CLI doesn't accept the value" — NOT "discard the
+	// data the user previously typed." Keep rendering the existing stored value
+	// even when spec.disabled is true so a future Droid/Kiro CLI flag landing
+	// doesn't silently drop prior intent.
+	const isInputDisabled = spec.disabled === true || disabledByControls;
+	const inputElement = (
+		<input
+			id={inputId}
+			type="text"
+			value={value}
+			onChange={(event) => onChange(event.currentTarget.value)}
+			placeholder={spec.placeholder}
+			disabled={isInputDisabled}
+			aria-disabled={spec.disabled === true ? "true" : undefined}
+			data-agent-id={agentId}
+			className="h-8 w-full rounded-md border border-border-bright bg-surface-2 px-2 text-[12px] text-text-primary placeholder:text-text-tertiary focus:border-border-focus focus:outline-none disabled:cursor-not-allowed disabled:opacity-60"
+		/>
+	);
+	const tooltipText = spec.tooltip;
+	// Radix Tooltip will not fire on a disabled <input>; wrap in a focusable
+	// span so the tooltip can attach. Same pattern as the per-card picker.
+	const labeledInput = spec.disabled ? (
+		<Tooltip content={tooltipText}>
+			<span tabIndex={0} className="block w-full focus:outline-none">
+				{inputElement}
+			</span>
+		</Tooltip>
+	) : tooltipText ? (
+		<Tooltip content={tooltipText}>{inputElement}</Tooltip>
+	) : (
+		inputElement
+	);
+	return (
+		<div className="grid items-center gap-3" style={{ gridTemplateColumns: "minmax(0, 1fr) minmax(0, 2fr)" }}>
+			<label htmlFor={inputId} className="text-[13px] text-text-primary">
+				{label}
+			</label>
+			<div className="min-w-0">{labeledInput}</div>
 		</div>
 	);
 }
@@ -375,6 +496,9 @@ export function RuntimeSettingsDialog({
 	const [shortcuts, setShortcuts] = useState<RuntimeProjectShortcut[]>([]);
 	const [commitPromptTemplate, setCommitPromptTemplate] = useState("");
 	const [openPrPromptTemplate, setOpenPrPromptTemplate] = useState("");
+	const [agentModelDefaultsDraft, setAgentModelDefaultsDraft] = useState<
+		Partial<Record<NonClineRuntimeAgentId, string>>
+	>({});
 	const [selectedPromptVariant, setSelectedPromptVariant] = useState<TaskGitAction>("commit");
 	const [copiedVariableToken, setCopiedVariableToken] = useState<string | null>(null);
 	const [saveError, setSaveError] = useState<string | null>(null);
@@ -445,6 +569,7 @@ export function RuntimeSettingsDialog({
 	const initialShortcuts = config?.shortcuts ?? [];
 	const initialCommitPromptTemplate = config?.commitPromptTemplate ?? "";
 	const initialOpenPrPromptTemplate = config?.openPrPromptTemplate ?? "";
+	const initialAgentModelDefaults = useMemo(() => readAgentModelDefaultsFromConfig(config), [config]);
 	const clineSettings = useRuntimeSettingsClineController({
 		open,
 		workspaceId,
@@ -488,18 +613,23 @@ export function RuntimeSettingsDialog({
 		) {
 			return true;
 		}
-		return (
+		if (
 			normalizeTemplateForComparison(openPrPromptTemplate) !==
 			normalizeTemplateForComparison(initialOpenPrPromptTemplate)
-		);
+		) {
+			return true;
+		}
+		return !areAgentModelDefaultsEqual(agentModelDefaultsDraft, initialAgentModelDefaults);
 	}, [
 		agentAutonomousModeEnabled,
+		agentModelDefaultsDraft,
 		clineMcpSettings.hasUnsavedChanges,
 		clineSettings.hasUnsavedChanges,
 		commitPromptTemplate,
 		config,
 		draftThemeId,
 		initialAgentAutonomousModeEnabled,
+		initialAgentModelDefaults,
 		initialCommitPromptTemplate,
 		initialOpenPrPromptTemplate,
 		initialReadyForReviewNotificationsEnabled,
@@ -522,9 +652,12 @@ export function RuntimeSettingsDialog({
 		setShortcuts(config?.shortcuts ?? []);
 		setCommitPromptTemplate(config?.commitPromptTemplate ?? "");
 		setOpenPrPromptTemplate(config?.openPrPromptTemplate ?? "");
+		setAgentModelDefaultsDraft(readAgentModelDefaultsFromConfig(config));
 		setSaveError(null);
 	}, [
+		config,
 		config?.agentAutonomousModeEnabled,
+		config?.agentModelDefaults,
 		config?.commitPromptTemplate,
 		config?.openPrPromptTemplate,
 		config?.readyForReviewNotificationsEnabled,
@@ -704,6 +837,7 @@ export function RuntimeSettingsDialog({
 			shortcuts,
 			commitPromptTemplate,
 			openPrPromptTemplate,
+			agentModelDefaults: buildAgentModelDefaultsPayload(agentModelDefaultsDraft),
 		});
 		if (!saved) {
 			setSaveError("Could not save runtime settings. Check runtime logs and try again.");
@@ -813,6 +947,29 @@ export function RuntimeSettingsDialog({
 							Allows agents to use tools without stopping for permission. Use at your own risk.
 						</p>
 					</div>
+
+					{/* ---- Default model for the currently selected non-Cline agent ---- */}
+					{isNonClineAgentId(selectedAgentId) ? (
+						<div className="rounded-lg border border-border bg-surface-0 px-4 py-3 mb-4">
+							<h6 className="text-[12px] font-semibold uppercase tracking-wider text-text-secondary m-0 mb-1">
+								Default model
+							</h6>
+							<p className="text-text-secondary text-[13px] mt-0 mb-3">
+								Used when a card doesn't override the model.
+							</p>
+							<AgentModelDefaultRow
+								agentId={selectedAgentId}
+								value={agentModelDefaultsDraft[selectedAgentId] ?? ""}
+								disabledByControls={controlsDisabled}
+								onChange={(nextValue) => {
+									setAgentModelDefaultsDraft((current) => ({
+										...current,
+										[selectedAgentId]: nextValue,
+									}));
+								}}
+							/>
+						</div>
+					) : null}
 
 					{/* ---- Cline ---- */}
 					{selectedAgentId === "cline" ? (

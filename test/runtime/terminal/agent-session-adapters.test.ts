@@ -710,4 +710,192 @@ describe("prepareAgentLaunch hook strategies", () => {
 		});
 		expect(kiroLaunch.args).toContain("--trust-all-tools");
 	});
+
+	it("threads model into Codex as a JSON-quoted -c override", async () => {
+		setupTempHome();
+		const launch = await prepareAgentLaunch({
+			taskId: "task-codex-model",
+			agentId: "codex",
+			binary: "codex",
+			args: [],
+			cwd: "/tmp",
+			prompt: "",
+			model: "gpt-5.4",
+		});
+
+		const modelOverrides = getCodexConfigOverrideValues(launch.args, "model");
+		expect(modelOverrides).toEqual([JSON.stringify("gpt-5.4")]);
+
+		const modelOverrideOccurrences = launch.args.filter((arg, index) => {
+			if (arg !== "-c" && arg !== "--config") {
+				return false;
+			}
+			const next = launch.args[index + 1];
+			return typeof next === "string" && next.startsWith("model=");
+		}).length;
+		expect(modelOverrideOccurrences).toBe(1);
+	});
+
+	it("JSON-stringifies adversarial Codex model ids that contain quotes and backslashes", async () => {
+		setupTempHome();
+		const adversarial = 'gpt-5"\\evil';
+		const launch = await prepareAgentLaunch({
+			taskId: "task-codex-model-adversarial",
+			agentId: "codex",
+			binary: "codex",
+			args: [],
+			cwd: "/tmp",
+			prompt: "",
+			model: adversarial,
+		});
+
+		const modelOverrides = getCodexConfigOverrideValues(launch.args, "model");
+		expect(modelOverrides).toHaveLength(1);
+		const raw = modelOverrides[0] ?? "";
+		expect(raw).toBe(JSON.stringify(adversarial));
+		expect(JSON.parse(raw)).toBe(adversarial);
+	});
+
+	it("threads model into Claude as --model", async () => {
+		setupTempHome();
+		const launch = await prepareAgentLaunch({
+			taskId: "task-claude-model",
+			agentId: "claude",
+			binary: "claude",
+			args: [],
+			cwd: "/tmp",
+			prompt: "",
+			model: "claude-sonnet-4-6",
+		});
+
+		const modelIndex = launch.args.indexOf("--model");
+		expect(modelIndex).toBeGreaterThanOrEqual(0);
+		expect(launch.args[modelIndex + 1]).toBe("claude-sonnet-4-6");
+	});
+
+	it("threads model into Gemini as --model", async () => {
+		setupTempHome();
+		const launch = await prepareAgentLaunch({
+			taskId: "task-gemini-model",
+			agentId: "gemini",
+			binary: "gemini",
+			args: [],
+			cwd: "/tmp",
+			prompt: "",
+			model: "gemini-2.5-flash",
+		});
+
+		const modelIndex = launch.args.indexOf("--model");
+		expect(modelIndex).toBeGreaterThanOrEqual(0);
+		expect(launch.args[modelIndex + 1]).toBe("gemini-2.5-flash");
+	});
+
+	it("OpenCode user --model wins over the recent-state fallback auto-prefix path", async () => {
+		const homePath = setupTempHome();
+		const localAppDataPath = join(homePath, "AppData", "Local");
+		process.env.LOCALAPPDATA = localAppDataPath;
+
+		const statePath = join(localAppDataPath, "opencode", "state");
+		mkdirSync(statePath, { recursive: true });
+		writeFileSync(
+			join(statePath, "model.json"),
+			JSON.stringify(
+				{
+					recent: [{ providerID: "anthropic", modelID: "claude-3-7-sonnet" }],
+				},
+				null,
+				2,
+			),
+			"utf8",
+		);
+
+		const launch = await prepareAgentLaunch({
+			taskId: "task-opencode-user-model",
+			agentId: "opencode",
+			binary: "opencode",
+			args: [],
+			cwd: "/tmp",
+			prompt: "",
+			model: "free-text-model",
+		});
+
+		const modelIndices = launch.args.reduce<number[]>((acc, arg, index) => {
+			if (arg === "--model") {
+				acc.push(index);
+			}
+			return acc;
+		}, []);
+		expect(modelIndices).toHaveLength(1);
+		expect(launch.args[modelIndices[0] + 1]).toBe("free-text-model");
+	});
+
+	it("OpenCode falls back to recent-state model when no user --model is provided", async () => {
+		const homePath = setupTempHome();
+		const localAppDataPath = join(homePath, "AppData", "Local");
+		process.env.LOCALAPPDATA = localAppDataPath;
+
+		const statePath = join(localAppDataPath, "opencode", "state");
+		mkdirSync(statePath, { recursive: true });
+		writeFileSync(
+			join(statePath, "model.json"),
+			JSON.stringify(
+				{
+					recent: [{ providerID: "anthropic", modelID: "claude-3-7-sonnet" }],
+				},
+				null,
+				2,
+			),
+			"utf8",
+		);
+
+		const launch = await prepareAgentLaunch({
+			taskId: "task-opencode-fallback-only",
+			agentId: "opencode",
+			binary: "opencode",
+			args: [],
+			cwd: "/tmp",
+			prompt: "",
+		});
+
+		const modelIndex = launch.args.indexOf("--model");
+		expect(modelIndex).toBeGreaterThanOrEqual(0);
+		expect(launch.args[modelIndex + 1]).toBe("anthropic/claude-3-7-sonnet");
+	});
+
+	it("Droid and Kiro hard-ignore the model arg and never synthesize MODEL-bearing env vars", async () => {
+		const sentinel = "sentinel-model-value-12345";
+
+		for (const agentId of ["droid", "kiro"] as const) {
+			setupTempHome();
+			// workspaceId + autonomousModeEnabled force each adapter through its env-populating
+			// branch (Droid: shouldWriteSettings; Kiro: hooks block) so the env-var sweep below
+			// actually inspects a non-empty launch.env — defending against a hypothetical future
+			// "set <AGENT>_MODEL=… for Droid as a workaround" PR.
+			const launch = await prepareAgentLaunch({
+				taskId: `task-${agentId}-model-ignored`,
+				agentId,
+				binary: agentId === "kiro" ? "kiro-cli" : "droid",
+				args: agentId === "kiro" ? ["chat"] : [],
+				autonomousModeEnabled: true,
+				cwd: "/tmp",
+				prompt: "",
+				workspaceId: "workspace-1",
+				model: sentinel,
+			});
+
+			expect(launch.args).not.toContain("--model");
+			expect(launch.args).not.toContain("-m");
+			expect(launch.args.some((arg) => arg.startsWith("--model="))).toBe(false);
+			expect(launch.args.some((arg) => arg.startsWith("-m="))).toBe(false);
+			expect(launch.args).not.toContain(sentinel);
+			expect(launch.args.some((arg) => arg.includes(sentinel))).toBe(false);
+
+			const envEntries = Object.entries(launch.env);
+			expect(envEntries.length).toBeGreaterThan(0);
+			for (const [key, value] of envEntries) {
+				expect(key.toUpperCase()).not.toContain("MODEL");
+				expect(value).not.toBe(sentinel);
+			}
+		}
+	});
 });

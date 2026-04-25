@@ -21,6 +21,7 @@ export interface RuntimeCreateTaskInput {
 	images?: RuntimeTaskImage[];
 	agentId?: RuntimeAgentId;
 	clineSettings?: RuntimeTaskClineSettings;
+	model?: string;
 	baseRef: string;
 }
 
@@ -33,6 +34,9 @@ export interface RuntimeUpdateTaskInput {
 	images?: RuntimeTaskImage[];
 	agentId?: RuntimeAgentId | null;
 	clineSettings?: RuntimeTaskClineSettings | null;
+	// `null` is a TS-internal clear sentinel for the in-process updateTask mutator only;
+	// it never crosses the wire (the wire schema stays optionalNonEmptyString, no .nullable()).
+	model?: string | null;
 	baseRef: string;
 }
 
@@ -309,6 +313,7 @@ export function addTaskToColumn(
 		images: cloneTaskImages(input.images),
 		...(input.agentId ? { agentId: input.agentId } : {}),
 		...(input.clineSettings !== undefined ? { clineSettings: cloneTaskClineSettings(input.clineSettings) } : {}),
+		...(input.model !== undefined ? { model: input.model } : {}),
 		baseRef,
 		createdAt: now,
 		updatedAt: now,
@@ -630,6 +635,7 @@ export function updateTask(
 						: input.clineSettings === null
 							? undefined
 							: cloneTaskClineSettings(input.clineSettings),
+				model: input.model === undefined ? card.model : (input.model ?? undefined),
 				baseRef,
 				updatedAt: now,
 			};

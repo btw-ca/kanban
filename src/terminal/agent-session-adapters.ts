@@ -37,6 +37,7 @@ export interface AgentAdapterLaunchInput {
 	resumeFromTrash?: boolean;
 	env?: Record<string, string | undefined>;
 	workspaceId?: string;
+	model?: string;
 }
 
 export type AgentOutputTransitionDetector = (
@@ -627,6 +628,9 @@ const claudeAdapter: AgentSessionAdapter = {
 			FORCE_HYPERLINK: "1",
 		};
 		const appendedSystemPrompt = resolveHomeAgentAppendSystemPrompt(input.taskId);
+		if (input.model) {
+			args.push("--model", input.model);
+		}
 		if (
 			input.autonomousModeEnabled &&
 			!input.startInPlanMode &&
@@ -760,6 +764,10 @@ const codexAdapter: AgentSessionAdapter = {
 			codexArgs.push("-c", "check_for_update_on_startup=false");
 		}
 
+		if (input.model && !hasCodexConfigOverride(codexArgs, "model")) {
+			codexArgs.push("-c", `model=${JSON.stringify(input.model)}`);
+		}
+
 		if (input.autonomousModeEnabled && !hasCliOption(codexArgs, "--dangerously-bypass-approvals-and-sandbox")) {
 			codexArgs.push("--dangerously-bypass-approvals-and-sandbox");
 		}
@@ -831,6 +839,10 @@ const geminiAdapter: AgentSessionAdapter = {
 	async prepare(input) {
 		const args = [...input.args];
 		const env: Record<string, string | undefined> = {};
+
+		if (input.model) {
+			args.push("--model", input.model);
+		}
 
 		if (input.autonomousModeEnabled && !hasCliOption(args, "--yolo")) {
 			args.push("--yolo");
@@ -1174,6 +1186,11 @@ const opencodeAdapter: AgentSessionAdapter = {
 			env.OPENCODE_CONFIG = configPath;
 		}
 
+		// User --model pushed BEFORE the hasOpenCodeModelArg fallback so it short-circuits the auto-prefix path. v1 accepts the asymmetry: free-text input is passed verbatim (no "provider/" prefix injection), unlike the fallback which auto-prefixes.
+		if (input.model && !hasOpenCodeModelArg(args)) {
+			args.push("--model", input.model);
+		}
+
 		// Workaround: with --prompt, OpenCode can pick an unexpected provider/model.
 		// Explicitly pass the user's preferred model so prompt runs stay on their usual provider.
 		if (!hasOpenCodeModelArg(args)) {
@@ -1200,6 +1217,9 @@ const opencodeAdapter: AgentSessionAdapter = {
 };
 
 const droidAdapter: AgentSessionAdapter = {
+	// Defense-in-depth: UI disables this input; never trust the UI gate alone.
+	// Droid has no documented model CLI flag; input.model is intentionally not consumed here
+	// and no MODEL-prefixed env var is synthesized as a workaround.
 	async prepare(input) {
 		const args = [...input.args];
 		const env: Record<string, string | undefined> = {};
@@ -1282,6 +1302,9 @@ const droidAdapter: AgentSessionAdapter = {
 };
 
 const kiroAdapter: AgentSessionAdapter = {
+	// Defense-in-depth: UI disables this input; never trust the UI gate alone.
+	// Kiro reads its model from ~/.kiro/agents/kanban.json, not a CLI flag; input.model is
+	// intentionally not consumed here and no MODEL-prefixed env var is synthesized as a workaround.
 	async prepare(input) {
 		const args = [...input.args];
 		const env: Record<string, string | undefined> = {};

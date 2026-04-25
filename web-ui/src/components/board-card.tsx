@@ -1,21 +1,17 @@
 import { Draggable } from "@hello-pangea/dnd";
-import { getRuntimeAgentCatalogEntry } from "@runtime-agent-catalog";
+import { getRuntimeAgentCatalogEntry, RUNTIME_AGENT_CATALOG } from "@runtime-agent-catalog";
 import { formatClineToolCallLabel } from "@runtime-cline-tool-call-display";
 import { buildTaskWorktreeDisplayPath } from "@runtime-task-worktree-path";
 import { AlertCircle, AlertTriangle, Bot, GitBranch, Pencil, Play, RotateCcw, Trash2 } from "lucide-react";
 import type { KeyboardEvent, MouseEvent } from "react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import {
-	formatClineReasoningEffortLabel,
-	formatClineSelectedModelButtonText,
-	resolveClineModelDisplayName,
-} from "@/components/detail-panels/cline-model-picker-options";
+import { type AgentModelDefaultsMap, buildTaskAgentModelLabel } from "@/components/task-agent-model-label";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
 import { Spinner } from "@/components/ui/spinner";
 import { Tooltip } from "@/components/ui/tooltip";
-import type { RuntimeTaskSessionSummary } from "@/runtime/types";
+import type { RuntimeAgentId, RuntimeTaskSessionSummary } from "@/runtime/types";
 import { useTaskWorkspaceSnapshotValue } from "@/stores/workspace-metadata-store";
 import type { BoardCard as BoardCardModel, BoardColumnId } from "@/types";
 import { getTaskAutoReviewCancelButtonLabel } from "@/types";
@@ -234,6 +230,8 @@ export function BoardCard({
 	isDependencyLinking = false,
 	workspacePath,
 	defaultClineModelId = null,
+	agentModelDefaults = null,
+	selectedAgentId = null,
 }: {
 	card: BoardCardModel;
 	index: number;
@@ -258,6 +256,8 @@ export function BoardCard({
 	isDependencyLinking?: boolean;
 	workspacePath?: string | null;
 	defaultClineModelId?: string | null;
+	agentModelDefaults?: AgentModelDefaultsMap | null;
+	selectedAgentId?: RuntimeAgentId | null;
 }): React.ReactElement {
 	const [isHovered, setIsHovered] = useState(false);
 	const [isEditingTitle, setIsEditingTitle] = useState(false);
@@ -434,42 +434,21 @@ export function BoardCard({
 		() => (card.agentId ? (getRuntimeAgentCatalogEntry(card.agentId)?.label ?? card.agentId) : null),
 		[card.agentId],
 	);
-	const modelOverrideLabel = useMemo(() => {
-		if (card.clineSettings === undefined) {
-			return null;
-		}
-		const explicitReasoningLabel = card.clineSettings.reasoningEffort
-			? formatClineReasoningEffortLabel(card.clineSettings.reasoningEffort)
-			: !card.clineSettings.providerId && !card.clineSettings.modelId
-				? "Default"
-				: null;
-		if (card.clineSettings.providerId && !card.clineSettings.modelId) {
-			const providerLabel = `Provider: ${card.clineSettings.providerId}`;
-			return explicitReasoningLabel ? `${providerLabel} (${explicitReasoningLabel})` : providerLabel;
-		}
-		const effectiveModelId = card.clineSettings.modelId ?? defaultClineModelId;
-		if (!effectiveModelId) {
-			return explicitReasoningLabel ? `Default model (${explicitReasoningLabel})` : null;
-		}
-		const modelName = resolveClineModelDisplayName(effectiveModelId);
-		if (explicitReasoningLabel) {
-			return `${modelName} (${explicitReasoningLabel})`;
-		}
-		const inheritedReasoningEffort = "";
-		return formatClineSelectedModelButtonText({
-			modelName,
-			reasoningEffort: inheritedReasoningEffort,
-			showReasoningEffort: Boolean(inheritedReasoningEffort),
-		});
-	}, [card.clineSettings, defaultClineModelId]);
-	const taskAgentSettingsLabel = useMemo(() => {
-		const parts = [agentOverrideLabel, modelOverrideLabel].filter((value): value is string => Boolean(value));
-		return parts.length > 0 ? parts.join(" · ") : null;
-	}, [agentOverrideLabel, modelOverrideLabel]);
+	const { label: modelOverrideLabel, fullModelId } = useMemo(
+		() =>
+			buildTaskAgentModelLabel({
+				card,
+				defaultClineModelId,
+				agentModelDefaults,
+				selectedAgentId,
+				runtimeAgentCatalog: RUNTIME_AGENT_CATALOG,
+				mode: "card",
+			}),
+		[card.agentId, card.clineSettings, card.model, defaultClineModelId, agentModelDefaults, selectedAgentId],
+	);
+	const hasTaskAgentSettingsLabel = Boolean(agentOverrideLabel || modelOverrideLabel);
 
-	const activeDescriptionDisplay = isDescriptionExpanded
-		? descriptionDisplay.expanded
-		: descriptionDisplay.collapsed;
+	const activeDescriptionDisplay = isDescriptionExpanded ? descriptionDisplay.expanded : descriptionDisplay.collapsed;
 
 	return (
 		<Draggable draggableId={card.id} index={index} isDragDisabled={false}>
@@ -688,9 +667,7 @@ export function BoardCard({
 														setIsDescriptionExpanded(!isDescriptionExpanded);
 													}}
 												>
-													{isDescriptionExpanded
-														? DESCRIPTION_COLLAPSE_LABEL
-														: DESCRIPTION_EXPAND_LABEL}
+													{isDescriptionExpanded ? DESCRIPTION_COLLAPSE_LABEL : DESCRIPTION_EXPAND_LABEL}
 												</button>
 											</>
 										) : isDescriptionExpanded && descriptionDisplay.collapsed.isTruncated ? (
@@ -714,7 +691,7 @@ export function BoardCard({
 									</p>
 								</div>
 							) : null}
-							{taskAgentSettingsLabel ? (
+							{hasTaskAgentSettingsLabel ? (
 								<div className="mt-1">
 									<span
 										className={cn(
@@ -725,7 +702,13 @@ export function BoardCard({
 										)}
 									>
 										<Bot size={12} className="shrink-0" />
-										<span className="truncate">{taskAgentSettingsLabel}</span>
+										<span className="truncate">
+											{agentOverrideLabel}
+											{agentOverrideLabel && modelOverrideLabel ? " · " : null}
+											{modelOverrideLabel ? (
+												<span title={fullModelId ?? undefined}>{modelOverrideLabel}</span>
+											) : null}
+										</span>
 									</span>
 								</div>
 							) : null}

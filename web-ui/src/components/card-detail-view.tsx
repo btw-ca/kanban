@@ -1,4 +1,5 @@
 import type { DropResult } from "@hello-pangea/dnd";
+import { getRuntimeAgentCatalogEntry, RUNTIME_AGENT_CATALOG } from "@runtime-agent-catalog";
 import {
 	Files,
 	GitCompareArrows,
@@ -17,6 +18,7 @@ import { ClineAgentChatPanel, type ClineAgentChatPanelHandle } from "@/component
 import { ColumnContextPanel } from "@/components/detail-panels/column-context-panel";
 import { type DiffLineComment, DiffViewerPanel } from "@/components/detail-panels/diff-viewer-panel";
 import { FileTreePanel } from "@/components/detail-panels/file-tree-panel";
+import { buildTaskAgentModelLabel } from "@/components/task-agent-model-label";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
 import { Tooltip } from "@/components/ui/tooltip";
@@ -336,6 +338,38 @@ function DiffToolbar({
 	);
 }
 
+function TaskAgentModelDetailHeader({
+	taskTitle,
+	agentLabel,
+	modelLabel,
+	fullModelId,
+}: {
+	taskTitle: string;
+	agentLabel: string | null;
+	modelLabel: string | null;
+	fullModelId: string | null;
+}): React.ReactElement | null {
+	if (!agentLabel && !modelLabel) {
+		return null;
+	}
+	return (
+		<div className="flex min-w-0 flex-col gap-0.5 border-b border-border bg-surface-1 px-3 py-1.5">
+			<p className="m-0 min-w-0 truncate text-sm font-medium text-text-primary" title={taskTitle}>
+				{taskTitle}
+			</p>
+			<p className="m-0 flex min-w-0 items-center text-xs text-text-secondary">
+				{agentLabel ? <span className="shrink-0">{agentLabel}</span> : null}
+				{agentLabel && modelLabel ? <span className="shrink-0">{" · "}</span> : null}
+				{modelLabel ? (
+					<span className="min-w-0 truncate" title={fullModelId ?? undefined}>
+						{modelLabel}
+					</span>
+				) : null}
+			</p>
+		</div>
+	);
+}
+
 export function CardDetailView({
 	selection,
 	currentProjectId,
@@ -544,6 +578,41 @@ export function CardDetailView({
 	const isTaskTerminalEnabled = selection.column.id === "in_progress" || selection.column.id === "review";
 	const effectiveTaskAgentId = sessionSummary?.agentId ?? selection.card.agentId ?? selectedAgentId;
 	const showClineAgentChatPanel = isNativeClineAgentSelected(effectiveTaskAgentId);
+	// Source the header label from the same chain the resolver uses (card.agentId ?? selectedAgentId)
+	// so the displayed agent name and the resolved model reflect the same agent. A live session
+	// may be running under a different agent (e.g. after flip), but the card's stored intent is
+	// what determines the model resolution, so the header should match.
+	const detailHeaderEffectiveAgentId = selection.card.agentId ?? selectedAgentId ?? null;
+	const detailHeaderAgentLabel = detailHeaderEffectiveAgentId
+		? (getRuntimeAgentCatalogEntry(detailHeaderEffectiveAgentId)?.label ?? detailHeaderEffectiveAgentId)
+		: null;
+	const { label: detailHeaderModelLabel, fullModelId: detailHeaderFullModelId } = useMemo(
+		() =>
+			buildTaskAgentModelLabel({
+				card: selection.card,
+				defaultClineModelId: runtimeConfig?.clineProviderSettings?.modelId ?? null,
+				agentModelDefaults: runtimeConfig?.agentModelDefaults ?? null,
+				selectedAgentId,
+				runtimeAgentCatalog: RUNTIME_AGENT_CATALOG,
+				mode: "detail",
+			}),
+		[
+			runtimeConfig?.agentModelDefaults,
+			runtimeConfig?.clineProviderSettings?.modelId,
+			selectedAgentId,
+			selection.card.agentId,
+			selection.card.clineSettings,
+			selection.card.model,
+		],
+	);
+	const detailHeader = (
+		<TaskAgentModelDetailHeader
+			taskTitle={selection.card.title || selection.card.prompt}
+			agentLabel={detailHeaderAgentLabel}
+			modelLabel={detailHeaderModelLabel}
+			fullModelId={detailHeaderFullModelId}
+		/>
+	);
 	const availablePaths = useMemo(() => {
 		if (!runtimeFiles || runtimeFiles.length === 0) {
 			return [];
@@ -738,6 +807,7 @@ export function CardDetailView({
 	if (isMobile) {
 		return (
 			<div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-surface-0">
+				{detailHeader}
 				<MobileDetailTabBar activeTab={mobileTab} onTabChange={setMobileTab} />
 				<div className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
 					<div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
@@ -829,159 +899,162 @@ export function CardDetailView({
 	}
 
 	return (
-		<div ref={detailLayoutRef} className="flex min-h-0 flex-1 overflow-hidden bg-surface-0">
-			{!isDiffExpanded ? (
-				<>
-					<div className="flex min-h-0 min-w-0" style={{ width: taskCardsPanelPercent }}>
-						<ColumnContextPanel
-							selection={selection}
-							workspacePath={workspacePath}
-							onCardSelect={onCardSelect}
-							taskSessions={taskSessions}
-							onTaskDragEnd={onTaskDragEnd}
-							onCreateTask={onCreateTask}
-							onStartTask={onStartTask}
-							onStartAllTasks={onStartAllTasks}
-							onClearTrash={onClearTrash}
-							editingTaskId={editingTaskId}
-							inlineTaskEditor={inlineTaskEditor}
-							onEditTask={onEditTask}
-							onSaveTaskTitle={onSaveTaskTitle}
-							onCommitTask={onCommitTask}
-							onOpenPrTask={onOpenPrTask}
-							onMoveToTrashTask={onMoveReviewCardToTrash}
-							onRestoreFromTrashTask={onRestoreTaskFromTrash}
-							commitTaskLoadingById={commitTaskLoadingById}
-							openPrTaskLoadingById={openPrTaskLoadingById}
-							moveToTrashLoadingById={moveToTrashLoadingById}
-							panelWidth="100%"
-							defaultClineModelId={runtimeConfig?.clineProviderSettings?.modelId ?? null}
-						/>
-					</div>
-					<ResizeHandle
-						orientation="vertical"
-						ariaLabel="Resize task cards and detail panels"
-						onMouseDown={handleSeparatorMouseDown}
-						className="z-10"
-					/>
-				</>
-			) : null}
-			<div
-				className="flex min-h-0 min-w-0 flex-col overflow-hidden"
-				style={{ width: isDiffExpanded ? "100%" : detailContentPanelPercent }}
-			>
-				{gitHistoryPanel ? (
-					<div className="flex min-h-0 flex-1 overflow-hidden">{gitHistoryPanel}</div>
-				) : (
+		<div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-surface-0">
+			{detailHeader}
+			<div ref={detailLayoutRef} className="flex min-h-0 flex-1 overflow-hidden bg-surface-0">
+				{!isDiffExpanded ? (
 					<>
-						<div ref={mainRowRef} className="flex min-h-0 flex-1 overflow-hidden">
-							<div
-								className="min-h-0 min-w-0"
-								style={{ display: isDiffExpanded ? "none" : "flex", width: agentPanelPercent }}
-							>
-								{agentChatPanel}
-							</div>
-							{!isDiffExpanded ? (
-								<ResizeHandle
-									orientation="vertical"
-									ariaLabel="Resize agent and diff panels"
-									onMouseDown={handleAgentDiffSeparatorMouseDown}
-									className="z-10"
-								/>
-							) : null}
-							<div
-								className="flex min-h-0 min-w-0 flex-col"
-								style={{ width: isDiffExpanded ? "100%" : diffPanelPercent }}
-							>
-								{isRuntimeAvailable ? (
-									<DiffToolbar
-										mode={diffMode}
-										onModeChange={setDiffMode}
-										isExpanded={isDiffExpanded}
-										onToggleExpand={handleToggleDiffExpand}
-										isFileTreeVisible={isFileTreeVisible}
-										onToggleFileTree={handleToggleFileTree}
+						<div className="flex min-h-0 min-w-0" style={{ width: taskCardsPanelPercent }}>
+							<ColumnContextPanel
+								selection={selection}
+								workspacePath={workspacePath}
+								onCardSelect={onCardSelect}
+								taskSessions={taskSessions}
+								onTaskDragEnd={onTaskDragEnd}
+								onCreateTask={onCreateTask}
+								onStartTask={onStartTask}
+								onStartAllTasks={onStartAllTasks}
+								onClearTrash={onClearTrash}
+								editingTaskId={editingTaskId}
+								inlineTaskEditor={inlineTaskEditor}
+								onEditTask={onEditTask}
+								onSaveTaskTitle={onSaveTaskTitle}
+								onCommitTask={onCommitTask}
+								onOpenPrTask={onOpenPrTask}
+								onMoveToTrashTask={onMoveReviewCardToTrash}
+								onRestoreFromTrashTask={onRestoreTaskFromTrash}
+								commitTaskLoadingById={commitTaskLoadingById}
+								openPrTaskLoadingById={openPrTaskLoadingById}
+								moveToTrashLoadingById={moveToTrashLoadingById}
+								panelWidth="100%"
+								defaultClineModelId={runtimeConfig?.clineProviderSettings?.modelId ?? null}
+							/>
+						</div>
+						<ResizeHandle
+							orientation="vertical"
+							ariaLabel="Resize task cards and detail panels"
+							onMouseDown={handleSeparatorMouseDown}
+							className="z-10"
+						/>
+					</>
+				) : null}
+				<div
+					className="flex min-h-0 min-w-0 flex-col overflow-hidden"
+					style={{ width: isDiffExpanded ? "100%" : detailContentPanelPercent }}
+				>
+					{gitHistoryPanel ? (
+						<div className="flex min-h-0 flex-1 overflow-hidden">{gitHistoryPanel}</div>
+					) : (
+						<>
+							<div ref={mainRowRef} className="flex min-h-0 flex-1 overflow-hidden">
+								<div
+									className="min-h-0 min-w-0"
+									style={{ display: isDiffExpanded ? "none" : "flex", width: agentPanelPercent }}
+								>
+									{agentChatPanel}
+								</div>
+								{!isDiffExpanded ? (
+									<ResizeHandle
+										orientation="vertical"
+										ariaLabel="Resize agent and diff panels"
+										onMouseDown={handleAgentDiffSeparatorMouseDown}
+										className="z-10"
 									/>
 								) : null}
-								<div className="flex min-h-0 flex-1">
-									{isWorkspaceChangesPending ? (
-										<WorkspaceChangesLoadingPanel panelFlex={detailDiffFileTreePanelFlex} />
-									) : hasNoWorkspaceFileChanges ? (
-										<WorkspaceChangesEmptyPanel title={emptyDiffTitle} />
-									) : (
-										<div ref={detailDiffRowRef} className="flex min-w-0 flex-1">
-											<div
-												className="flex min-h-0 min-w-0"
-												style={{
-													flex: isFileTreeVisible ? `0 0 ${detailDiffContentPanelPercent}` : "1 1 0",
-												}}
-											>
-												<DiffViewerPanel
-													workspaceFiles={isRuntimeAvailable ? runtimeFiles : null}
-													selectedPath={selectedPath}
-													onSelectedPathChange={setSelectedPath}
-													viewMode={isDiffExpanded ? "split" : "unified"}
-													onAddToTerminal={
-														onAddReviewComments || showClineAgentChatPanel
-															? handleAddDiffComments
-															: undefined
-													}
-													onSendToTerminal={
-														onSendReviewComments || showClineAgentChatPanel
-															? handleSendDiffComments
-															: undefined
-													}
-													comments={diffComments}
-													onCommentsChange={setDiffComments}
-												/>
-											</div>
-											{isFileTreeVisible ? (
-												<>
-													<ResizeHandle
-														orientation="vertical"
-														ariaLabel="Resize detail diff panels"
-														onMouseDown={handleDetailDiffSeparatorMouseDown}
-														className="z-10"
+								<div
+									className="flex min-h-0 min-w-0 flex-col"
+									style={{ width: isDiffExpanded ? "100%" : diffPanelPercent }}
+								>
+									{isRuntimeAvailable ? (
+										<DiffToolbar
+											mode={diffMode}
+											onModeChange={setDiffMode}
+											isExpanded={isDiffExpanded}
+											onToggleExpand={handleToggleDiffExpand}
+											isFileTreeVisible={isFileTreeVisible}
+											onToggleFileTree={handleToggleFileTree}
+										/>
+									) : null}
+									<div className="flex min-h-0 flex-1">
+										{isWorkspaceChangesPending ? (
+											<WorkspaceChangesLoadingPanel panelFlex={detailDiffFileTreePanelFlex} />
+										) : hasNoWorkspaceFileChanges ? (
+											<WorkspaceChangesEmptyPanel title={emptyDiffTitle} />
+										) : (
+											<div ref={detailDiffRowRef} className="flex min-w-0 flex-1">
+												<div
+													className="flex min-h-0 min-w-0"
+													style={{
+														flex: isFileTreeVisible ? `0 0 ${detailDiffContentPanelPercent}` : "1 1 0",
+													}}
+												>
+													<DiffViewerPanel
+														workspaceFiles={isRuntimeAvailable ? runtimeFiles : null}
+														selectedPath={selectedPath}
+														onSelectedPathChange={setSelectedPath}
+														viewMode={isDiffExpanded ? "split" : "unified"}
+														onAddToTerminal={
+															onAddReviewComments || showClineAgentChatPanel
+																? handleAddDiffComments
+																: undefined
+														}
+														onSendToTerminal={
+															onSendReviewComments || showClineAgentChatPanel
+																? handleSendDiffComments
+																: undefined
+														}
+														comments={diffComments}
+														onCommentsChange={setDiffComments}
 													/>
-													<div
-														className="flex min-h-0 min-w-0"
-														style={{ flex: `0 0 ${detailDiffFileTreePanelPercent}` }}
-													>
-														<FileTreePanel
-															workspaceFiles={isRuntimeAvailable ? runtimeFiles : null}
-															selectedPath={selectedPath}
-															onSelectPath={setSelectedPath}
-															panelFlex="1 1 0"
+												</div>
+												{isFileTreeVisible ? (
+													<>
+														<ResizeHandle
+															orientation="vertical"
+															ariaLabel="Resize detail diff panels"
+															onMouseDown={handleDetailDiffSeparatorMouseDown}
+															className="z-10"
 														/>
-													</div>
-												</>
-											) : null}
-										</div>
-									)}
+														<div
+															className="flex min-h-0 min-w-0"
+															style={{ flex: `0 0 ${detailDiffFileTreePanelPercent}` }}
+														>
+															<FileTreePanel
+																workspaceFiles={isRuntimeAvailable ? runtimeFiles : null}
+																selectedPath={selectedPath}
+																onSelectPath={setSelectedPath}
+																panelFlex="1 1 0"
+															/>
+														</div>
+													</>
+												) : null}
+											</div>
+										)}
+									</div>
 								</div>
 							</div>
-						</div>
-						{bottomTerminalOpen && bottomTerminalTaskId ? (
-							<BottomTerminalSection
-								taskId={bottomTerminalTaskId}
-								workspaceId={currentProjectId}
-								summary={bottomTerminalSummary}
-								onSummary={onSessionSummary}
-								onClose={onBottomTerminalClose}
-								subtitle={bottomTerminalSubtitle}
-								terminalThemeColors={terminalThemeColors}
-								onConnectionReady={onBottomTerminalConnectionReady}
-								agentCommand={bottomTerminalAgentCommand}
-								onSendAgentCommand={onBottomTerminalSendAgentCommand}
-								paneHeight={bottomTerminalPaneHeight}
-								onPaneHeightChange={onBottomTerminalPaneHeightChange}
-								onCollapse={onBottomTerminalCollapse}
-								isExpanded={isBottomTerminalExpanded}
-								onToggleExpand={onBottomTerminalToggleExpand}
-							/>
-						) : null}
-					</>
-				)}
+							{bottomTerminalOpen && bottomTerminalTaskId ? (
+								<BottomTerminalSection
+									taskId={bottomTerminalTaskId}
+									workspaceId={currentProjectId}
+									summary={bottomTerminalSummary}
+									onSummary={onSessionSummary}
+									onClose={onBottomTerminalClose}
+									subtitle={bottomTerminalSubtitle}
+									terminalThemeColors={terminalThemeColors}
+									onConnectionReady={onBottomTerminalConnectionReady}
+									agentCommand={bottomTerminalAgentCommand}
+									onSendAgentCommand={onBottomTerminalSendAgentCommand}
+									paneHeight={bottomTerminalPaneHeight}
+									onPaneHeightChange={onBottomTerminalPaneHeightChange}
+									onCollapse={onBottomTerminalCollapse}
+									isExpanded={isBottomTerminalExpanded}
+									onToggleExpand={onBottomTerminalToggleExpand}
+								/>
+							) : null}
+						</>
+					)}
+				</div>
 			</div>
 		</div>
 	);

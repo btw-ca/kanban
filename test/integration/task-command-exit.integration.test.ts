@@ -624,4 +624,381 @@ describe("source task commands", () => {
 			cleanupHome();
 		}
 	});
+
+	it("persists --model on task create, update, and clear", { timeout: 60_000 }, async () => {
+		const { path: homeDir, cleanup: cleanupHome } = createTempDir("kanban-home-task-model-");
+		const { path: projectPath, cleanup: cleanupProject } = createTempDir("kanban-project-task-model-");
+
+		try {
+			initGitRepository(projectPath);
+			writeFileSync(join(projectPath, "README.md"), "# Task Model Test\n", "utf8");
+			commitAll(projectPath, "init");
+
+			const port = String(await getAvailablePort());
+			const env = createGitTestEnv({
+				HOME: homeDir,
+				USERPROFILE: homeDir,
+				KANBAN_RUNTIME_PORT: port,
+			});
+
+			const serverProcess = spawn(
+				process.execPath,
+				[
+					"--require",
+					resolveShutdownIpcHookPath(),
+					"--import",
+					resolveTsxLoaderImportSpecifier(),
+					resolve(process.cwd(), "src/cli.ts"),
+					"--no-open",
+				],
+				{
+					cwd: projectPath,
+					env,
+					stdio: ["ignore", "pipe", "pipe", "ipc"],
+				},
+			);
+
+			try {
+				await waitForServerStart(serverProcess);
+
+				const created = await runCliCommandAndCollectOutput({
+					args: [
+						"task",
+						"create",
+						"--prompt",
+						"Persisted model test",
+						"--project-path",
+						projectPath,
+						"--agent-id",
+						"codex",
+						"--model",
+						"gpt-5.4",
+						"--title",
+						"test",
+					],
+					cwd: projectPath,
+					env,
+				});
+				expect(created.didExit).toBe(true);
+				expect(created.exitCode).toBe(0);
+				const createdPayload = JSON.parse(created.stdout) as {
+					ok?: boolean;
+					task?: { id?: string; model?: string; agentId?: string };
+				};
+				expect(createdPayload.ok).toBe(true);
+				expect(createdPayload.task?.agentId).toBe("codex");
+				expect(createdPayload.task?.model).toBe("gpt-5.4");
+				const taskId = createdPayload.task?.id ?? "";
+				expect(taskId.length).toBeGreaterThan(0);
+
+				const listed = await runCliCommandAndCollectOutput({
+					args: ["task", "list", "--project-path", projectPath],
+					cwd: projectPath,
+					env,
+				});
+				expect(listed.exitCode).toBe(0);
+				const listedPayload = JSON.parse(listed.stdout) as {
+					tasks?: Array<{ id: string; model?: string }>;
+				};
+				const persisted = listedPayload.tasks?.find((t) => t.id === taskId);
+				expect(persisted?.model).toBe("gpt-5.4");
+
+				const updated = await runCliCommandAndCollectOutput({
+					args: [
+						"task",
+						"update",
+						"--task-id",
+						taskId,
+						"--project-path",
+						projectPath,
+						"--model",
+						"claude-sonnet-4-6",
+					],
+					cwd: projectPath,
+					env,
+				});
+				expect(updated.exitCode).toBe(0);
+				const updatedPayload = JSON.parse(updated.stdout) as {
+					ok?: boolean;
+					task?: { model?: string };
+				};
+				expect(updatedPayload.ok).toBe(true);
+				expect(updatedPayload.task?.model).toBe("claude-sonnet-4-6");
+
+				const cleared = await runCliCommandAndCollectOutput({
+					args: ["task", "update", "--task-id", taskId, "--project-path", projectPath, "--model", "default"],
+					cwd: projectPath,
+					env,
+				});
+				expect(cleared.exitCode).toBe(0);
+				const clearedPayload = JSON.parse(cleared.stdout) as {
+					ok?: boolean;
+					task?: { model?: string };
+				};
+				expect(clearedPayload.ok).toBe(true);
+				expect(clearedPayload.task?.model).toBeUndefined();
+			} finally {
+				await requestGracefulShutdown(serverProcess);
+				const stopped = await waitForExit(serverProcess, 5_000);
+				if (!stopped) {
+					serverProcess.kill("SIGKILL");
+					await waitForExit(serverProcess, 5_000);
+				}
+			}
+		} finally {
+			cleanupProject();
+			cleanupHome();
+		}
+	});
+
+	it("rejects --model on the Cline agent (collision matrix 19a-c)", { timeout: 60_000 }, async () => {
+		const { path: homeDir, cleanup: cleanupHome } = createTempDir("kanban-home-task-model-cline-");
+		const { path: projectPath, cleanup: cleanupProject } = createTempDir("kanban-project-task-model-cline-");
+
+		try {
+			initGitRepository(projectPath);
+			writeFileSync(join(projectPath, "README.md"), "# Cline Model Collision Test\n", "utf8");
+			commitAll(projectPath, "init");
+
+			// Pre-write the global runtime config so selectedAgentId === cline before the server starts.
+			// Without this, kanban auto-detects the best installed agent (typically a non-Cline CLI on the test
+			// machine), which would skip the case-19c rejection and let the update succeed.
+			const globalConfigDir = join(homeDir, ".cline", "kanban");
+			mkdirSync(globalConfigDir, { recursive: true });
+			writeFileSync(join(globalConfigDir, "config.json"), JSON.stringify({ selectedAgentId: "cline" }), "utf8");
+
+			const port = String(await getAvailablePort());
+			const env = createGitTestEnv({
+				HOME: homeDir,
+				USERPROFILE: homeDir,
+				KANBAN_RUNTIME_PORT: port,
+			});
+
+			const serverProcess = spawn(
+				process.execPath,
+				[
+					"--require",
+					resolveShutdownIpcHookPath(),
+					"--import",
+					resolveTsxLoaderImportSpecifier(),
+					resolve(process.cwd(), "src/cli.ts"),
+					"--no-open",
+				],
+				{
+					cwd: projectPath,
+					env,
+					stdio: ["ignore", "pipe", "pipe", "ipc"],
+				},
+			);
+
+			try {
+				await waitForServerStart(serverProcess);
+
+				// 19a: explicit --agent-id cline + --model on create → reject (explicit form)
+				const create19a = await runCliCommandAndCollectOutput({
+					args: [
+						"task",
+						"create",
+						"--prompt",
+						"Test 19a",
+						"--project-path",
+						projectPath,
+						"--agent-id",
+						"cline",
+						"--model",
+						"gpt-5.4",
+					],
+					cwd: projectPath,
+					env,
+				});
+				expect(create19a.exitCode).toBe(1);
+				const create19aPayload = JSON.parse(create19a.stdout) as { ok?: boolean; error?: string };
+				expect(create19aPayload.ok).toBe(false);
+				expect(create19aPayload.error).toContain(
+					"--model is not supported for the Cline agent — use --cline-model instead.",
+				);
+
+				// task create with --model and no --agent-id under default Cline config (fresh-install
+				// user path on create). No taskId exists yet, so the explicit-form wording is reused.
+				const createImplicitCline = await runCliCommandAndCollectOutput({
+					args: [
+						"task",
+						"create",
+						"--prompt",
+						"Implicit cline create",
+						"--project-path",
+						projectPath,
+						"--model",
+						"gpt-5.4",
+					],
+					cwd: projectPath,
+					env,
+				});
+				expect(createImplicitCline.exitCode).toBe(1);
+				const createImplicitClinePayload = JSON.parse(createImplicitCline.stdout) as {
+					ok?: boolean;
+					error?: string;
+				};
+				expect(createImplicitClinePayload.ok).toBe(false);
+				expect(createImplicitClinePayload.error).toContain(
+					"--model is not supported for the Cline agent — use --cline-model instead.",
+				);
+
+				// 19b setup: create a Cline-agent card (no --model)
+				const cline19bSetup = await runCliCommandAndCollectOutput({
+					args: [
+						"task",
+						"create",
+						"--prompt",
+						"Test 19b setup",
+						"--project-path",
+						projectPath,
+						"--agent-id",
+						"cline",
+					],
+					cwd: projectPath,
+					env,
+				});
+				expect(cline19bSetup.exitCode).toBe(0);
+				const cline19bPayload = JSON.parse(cline19bSetup.stdout) as {
+					ok?: boolean;
+					task?: { id?: string; agentId?: string };
+				};
+				expect(cline19bPayload.task?.agentId).toBe("cline");
+				const cline19bId = cline19bPayload.task?.id ?? "";
+
+				// 19b: update card with task.agentId === cline, no --agent-id → reject (implicit form)
+				const update19b = await runCliCommandAndCollectOutput({
+					args: ["task", "update", "--task-id", cline19bId, "--project-path", projectPath, "--model", "gpt-5.4"],
+					cwd: projectPath,
+					env,
+				});
+				expect(update19b.exitCode).toBe(1);
+				const update19bPayload = JSON.parse(update19b.stdout) as { ok?: boolean; error?: string };
+				expect(update19bPayload.ok).toBe(false);
+				expect(update19bPayload.error).toContain(
+					`Task "${cline19bId}" uses the Cline agent; --model is not supported — use --cline-model instead.`,
+				);
+
+				// 19c setup: create a card without --agent-id (default config = cline → fresh-install user path)
+				const cline19cSetup = await runCliCommandAndCollectOutput({
+					args: ["task", "create", "--prompt", "Test 19c setup", "--project-path", projectPath],
+					cwd: projectPath,
+					env,
+				});
+				expect(cline19cSetup.exitCode).toBe(0);
+				const cline19cPayload = JSON.parse(cline19cSetup.stdout) as {
+					ok?: boolean;
+					task?: { id?: string; agentId?: string };
+				};
+				expect(cline19cPayload.task?.agentId).toBeUndefined();
+				const cline19cId = cline19cPayload.task?.id ?? "";
+
+				// 19c: update card with task.agentId === undefined and default config (cline) → reject (implicit form)
+				const update19c = await runCliCommandAndCollectOutput({
+					args: ["task", "update", "--task-id", cline19cId, "--project-path", projectPath, "--model", "gpt-5.4"],
+					cwd: projectPath,
+					env,
+				});
+				expect(update19c.exitCode).toBe(1);
+				const update19cPayload = JSON.parse(update19c.stdout) as { ok?: boolean; error?: string };
+				expect(update19cPayload.ok).toBe(false);
+				expect(update19cPayload.error).toContain(
+					`Task "${cline19cId}" uses the Cline agent; --model is not supported — use --cline-model instead.`,
+				);
+			} finally {
+				await requestGracefulShutdown(serverProcess);
+				const stopped = await waitForExit(serverProcess, 5_000);
+				if (!stopped) {
+					serverProcess.kill("SIGKILL");
+					await waitForExit(serverProcess, 5_000);
+				}
+			}
+		} finally {
+			cleanupProject();
+			cleanupHome();
+		}
+	});
+
+	it("accepts --model when selectedAgentId overrides default Cline (case 19d)", { timeout: 60_000 }, async () => {
+		const { path: homeDir, cleanup: cleanupHome } = createTempDir("kanban-home-task-model-19d-");
+		const { path: projectPath, cleanup: cleanupProject } = createTempDir("kanban-project-task-model-19d-");
+
+		try {
+			initGitRepository(projectPath);
+			writeFileSync(join(projectPath, "README.md"), "# Model 19d Test\n", "utf8");
+			commitAll(projectPath, "init");
+
+			// Pre-write the global runtime config so selectedAgentId === codex before the server starts.
+			const globalConfigDir = join(homeDir, ".cline", "kanban");
+			mkdirSync(globalConfigDir, { recursive: true });
+			writeFileSync(join(globalConfigDir, "config.json"), JSON.stringify({ selectedAgentId: "codex" }), "utf8");
+
+			const port = String(await getAvailablePort());
+			const env = createGitTestEnv({
+				HOME: homeDir,
+				USERPROFILE: homeDir,
+				KANBAN_RUNTIME_PORT: port,
+			});
+
+			const serverProcess = spawn(
+				process.execPath,
+				[
+					"--require",
+					resolveShutdownIpcHookPath(),
+					"--import",
+					resolveTsxLoaderImportSpecifier(),
+					resolve(process.cwd(), "src/cli.ts"),
+					"--no-open",
+				],
+				{
+					cwd: projectPath,
+					env,
+					stdio: ["ignore", "pipe", "pipe", "ipc"],
+				},
+			);
+
+			try {
+				await waitForServerStart(serverProcess);
+
+				// Create a card without --agent-id; card.agentId should be undefined.
+				const created = await runCliCommandAndCollectOutput({
+					args: ["task", "create", "--prompt", "Test 19d", "--project-path", projectPath],
+					cwd: projectPath,
+					env,
+				});
+				expect(created.exitCode).toBe(0);
+				const createdPayload = JSON.parse(created.stdout) as {
+					ok?: boolean;
+					task?: { id?: string; agentId?: string };
+				};
+				expect(createdPayload.task?.agentId).toBeUndefined();
+				const taskId = createdPayload.task?.id ?? "";
+
+				// 19d: task.agentId === undefined + selectedAgentId === codex + --model → ACCEPT
+				const updated = await runCliCommandAndCollectOutput({
+					args: ["task", "update", "--task-id", taskId, "--project-path", projectPath, "--model", "gpt-5.4"],
+					cwd: projectPath,
+					env,
+				});
+				expect(updated.exitCode).toBe(0);
+				const updatedPayload = JSON.parse(updated.stdout) as {
+					ok?: boolean;
+					task?: { model?: string };
+				};
+				expect(updatedPayload.ok).toBe(true);
+				expect(updatedPayload.task?.model).toBe("gpt-5.4");
+			} finally {
+				await requestGracefulShutdown(serverProcess);
+				const stopped = await waitForExit(serverProcess, 5_000);
+				if (!stopped) {
+					serverProcess.kill("SIGKILL");
+					await waitForExit(serverProcess, 5_000);
+				}
+			}
+		} finally {
+			cleanupProject();
+			cleanupHome();
+		}
+	});
 });

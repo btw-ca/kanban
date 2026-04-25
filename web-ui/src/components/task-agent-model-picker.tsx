@@ -13,6 +13,7 @@ import {
 import { SearchSelectDropdown } from "@/components/search-select-dropdown";
 import { cn } from "@/components/ui/cn";
 import { NativeSelect } from "@/components/ui/native-select";
+import { Tooltip } from "@/components/ui/tooltip";
 import { fetchClineProviderCatalog, fetchClineProviderModels } from "@/runtime/runtime-config-query";
 import type {
 	RuntimeAgentId,
@@ -21,6 +22,48 @@ import type {
 	RuntimeClineReasoningEffort,
 	RuntimeTaskClineSettings,
 } from "@/runtime/types";
+
+// ---------------------------------------------------------------------------
+// Per-agent model row metadata (placeholders + tooltips)
+// ---------------------------------------------------------------------------
+
+export type NonClineRuntimeAgentId = Exclude<RuntimeAgentId, "cline">;
+
+export interface AgentModelRowSpec {
+	placeholder: string;
+	tooltip?: string;
+	disabled?: boolean;
+}
+
+// Single source of truth for non-Cline per-agent Model input metadata. Reused
+// by the picker AND the runtime settings dialog. Adding a new non-Cline
+// RuntimeAgentId becomes a compile error here (missing key in the typed map),
+// in the settings dialog row map, and in the runtimeAgentModelDefaultsSchema.
+//
+// Prefer aliases (e.g. "sonnet") over dated ids where the CLI supports them — survive vendor model refreshes without doc churn.
+export const AGENT_MODEL_ROW_SPECS: Record<NonClineRuntimeAgentId, AgentModelRowSpec> = {
+	codex: { placeholder: "e.g. gpt-5-codex" },
+	claude: { placeholder: "e.g. sonnet" },
+	gemini: { placeholder: "e.g. gemini-2.5-flash" },
+	opencode: {
+		placeholder: "provider/model — e.g. anthropic/claude-sonnet-4-5",
+		tooltip: "Use provider/model — e.g. anthropic/claude-sonnet-4-5.",
+	},
+	droid: {
+		placeholder: "Model selection unavailable",
+		tooltip: "Droid doesn't support model selection from Kanban yet.",
+		disabled: true,
+	},
+	kiro: {
+		placeholder: "Configured via ~/.kiro/agents/kanban.json",
+		tooltip: "Kiro reads its model from ~/.kiro/agents/kanban.json — edit that file to change it.",
+		disabled: true,
+	},
+};
+
+export function isNonClineAgentId(id: RuntimeAgentId | null | undefined): id is NonClineRuntimeAgentId {
+	return id !== null && id !== undefined && id !== "cline";
+}
 
 // ---------------------------------------------------------------------------
 // Hook: manages fetch state for Cline provider catalog + model lists
@@ -229,6 +272,8 @@ export function TaskAgentModelPicker({
 	onAgentIdChange,
 	clineSettings,
 	onClineSettingsChange,
+	model,
+	onModelChange,
 	agentOptions,
 	clineProviderOptions,
 	clineModelOptions,
@@ -246,6 +291,9 @@ export function TaskAgentModelPicker({
 	onAgentIdChange: (value: RuntimeAgentId | undefined) => void;
 	clineSettings?: RuntimeTaskClineSettings | undefined;
 	onClineSettingsChange?: (value: RuntimeTaskClineSettings | undefined) => void;
+	/** Non-Cline per-card model override; controlled mirror of `card.model`. */
+	model?: string | undefined;
+	onModelChange?: (value: string | undefined) => void;
 	agentOptions: Array<{ value: string; label: string }>;
 	clineProviderOptions: Array<{ value: string; label: string }>;
 	clineModelOptions: Array<{ value: string; label: string }>;
@@ -278,6 +326,14 @@ export function TaskAgentModelPicker({
 	// (either explicitly overridden to cline, or defaulting to cline)
 	const effectiveAgentId = agentId ?? defaultAgentId ?? null;
 	const showClineProviderPicker = effectiveAgentId === "cline";
+	const genericModelInputProps =
+		isNonClineAgentId(effectiveAgentId) && onModelChange !== undefined
+			? {
+					agentId: effectiveAgentId,
+					spec: AGENT_MODEL_ROW_SPECS[effectiveAgentId],
+					onModelChange,
+				}
+			: null;
 
 	// Show the Cline model picker when a provider is effectively selected
 	// (either explicitly overridden, or the global default provider is set)
@@ -599,9 +655,69 @@ export function TaskAgentModelPicker({
 								) : null}
 							</div>
 						) : null}
+						{genericModelInputProps !== null ? (
+							<GenericModelInput {...genericModelInputProps} model={model} />
+						) : null}
 					</div>
 				</Collapsible.Content>
 			</Collapsible.Root>
+		</div>
+	);
+}
+
+// ---------------------------------------------------------------------------
+// Generic non-Cline Model input
+// ---------------------------------------------------------------------------
+
+function GenericModelInput({
+	agentId,
+	spec,
+	model,
+	onModelChange,
+}: {
+	agentId: NonClineRuntimeAgentId;
+	spec: AgentModelRowSpec;
+	model: string | undefined;
+	onModelChange: (value: string | undefined) => void;
+}): ReactElement {
+	const inputClassName =
+		"h-8 w-full rounded-md border border-border-bright bg-surface-2 px-2 text-[12px] text-text-primary placeholder:text-text-tertiary focus:border-border-focus focus:outline-none disabled:cursor-not-allowed disabled:opacity-60";
+	const inputValue = model ?? "";
+	const inputElement = (
+		<input
+			type="text"
+			value={inputValue}
+			onChange={(event) => {
+				const next = event.currentTarget.value;
+				onModelChange(next === "" ? undefined : next);
+			}}
+			placeholder={spec.placeholder}
+			disabled={spec.disabled}
+			aria-disabled={spec.disabled ? "true" : undefined}
+			data-agent-id={agentId}
+			className={inputClassName}
+		/>
+	);
+
+	const labeledInput = spec.disabled ? (
+		// Radix Tooltip will not fire on a disabled <input>; wrap in a focusable
+		// span so the tooltip can attach. Disabled state means "the CLI doesn't
+		// accept the value" — NOT "discard the data the user previously typed."
+		<Tooltip content={spec.tooltip}>
+			<span tabIndex={0} className="block w-full focus:outline-none">
+				{inputElement}
+			</span>
+		</Tooltip>
+	) : spec.tooltip ? (
+		<Tooltip content={spec.tooltip}>{inputElement}</Tooltip>
+	) : (
+		inputElement
+	);
+
+	return (
+		<div className="w-full sm:w-1/2 min-w-0">
+			<span className="text-[11px] text-text-secondary block mb-1">Model</span>
+			{labeledInput}
 		</div>
 	);
 }

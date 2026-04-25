@@ -1,4 +1,4 @@
-import { act, useEffect } from "react";
+import { act, type ReactNode, useEffect, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -23,6 +23,15 @@ vi.mock("@runtime-agent-catalog", () => ({
 vi.mock("@/runtime/runtime-config-query", () => ({
 	fetchClineProviderCatalog: fetchClineProviderCatalogMock,
 	fetchClineProviderModels: fetchClineProviderModelsMock,
+}));
+
+vi.mock("@/components/ui/tooltip", () => ({
+	Tooltip: ({ content, children }: { content?: ReactNode; children: ReactNode }) => (
+		<span data-testid="tooltip" data-tooltip-content={typeof content === "string" ? content : ""}>
+			{children}
+		</span>
+	),
+	TooltipProvider: ({ children }: { children: ReactNode }) => children,
 }));
 
 function createProvider(
@@ -761,5 +770,375 @@ describe("TaskAgentModelPicker – inherited default reasoning effort", () => {
 
 		expect(container.textContent).toContain("GPT-5.3 Codex");
 		expect(container.textContent).not.toContain("GPT-5.3 Codex (High)");
+	});
+});
+
+// ---------------------------------------------------------------------------
+// Non-Cline generic Model input branch
+// ---------------------------------------------------------------------------
+
+function setInputValue(input: HTMLInputElement, value: string): void {
+	const descriptor = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value");
+	descriptor?.set?.call(input, value);
+	input.dispatchEvent(new Event("input", { bubbles: true }));
+}
+
+function setSelectValue(select: HTMLSelectElement, value: string): void {
+	const descriptor = Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, "value");
+	descriptor?.set?.call(select, value);
+	select.dispatchEvent(new Event("change", { bubbles: true }));
+}
+
+async function openOverrideSettings(): Promise<void> {
+	const trigger = Array.from(container.querySelectorAll("button")).find((b) =>
+		b.textContent?.includes("Override Agent Settings"),
+	);
+	expect(trigger).not.toBeUndefined();
+	await act(async () => {
+		(trigger as HTMLButtonElement).click();
+	});
+}
+
+function findModelInput(): HTMLInputElement | null {
+	return container.querySelector<HTMLInputElement>("input[data-agent-id]");
+}
+
+const NON_CLINE_AGENT_OPTIONS = [
+	{ value: "", label: "Cline" },
+	{ value: "codex", label: "Codex" },
+	{ value: "claude", label: "Claude Code" },
+	{ value: "gemini", label: "Gemini" },
+	{ value: "opencode", label: "OpenCode" },
+	{ value: "droid", label: "Droid" },
+	{ value: "kiro", label: "Kiro" },
+];
+
+describe("TaskAgentModelPicker – non-Cline generic Model input", () => {
+	it.each([
+		["codex", "e.g. gpt-5-codex"],
+		["claude", "e.g. sonnet"],
+		["gemini", "e.g. gemini-2.5-flash"],
+		["opencode", "provider/model — e.g. anthropic/claude-sonnet-4-5"],
+	] as const)(
+		"renders an editable Model input with the correct placeholder for %s (Test 20)",
+		async (agentId, expectedPlaceholder) => {
+			const { TaskAgentModelPicker } = await import("@/components/task-agent-model-picker");
+			await act(async () =>
+				root.render(
+					<TaskAgentModelPicker
+						agentId={agentId as RuntimeAgentId}
+						onAgentIdChange={() => {}}
+						clineSettings={undefined}
+						onClineSettingsChange={() => {}}
+						model={undefined}
+						onModelChange={() => {}}
+						agentOptions={NON_CLINE_AGENT_OPTIONS}
+						clineProviderOptions={[]}
+						clineModelOptions={[]}
+						isLoadingProviders={false}
+						isLoadingModels={false}
+						defaultAgentId={"cline" as RuntimeAgentId}
+					/>,
+				),
+			);
+
+			await openOverrideSettings();
+
+			const input = findModelInput();
+			expect(input).not.toBeNull();
+			expect(input!.getAttribute("data-agent-id")).toBe(agentId);
+			expect(input!.placeholder).toBe(expectedPlaceholder);
+			expect(input!.disabled).toBe(false);
+			expect(input!.getAttribute("aria-disabled")).toBeNull();
+		},
+	);
+
+	it("does not render the Cline provider/model pickers for a non-Cline agent (Test 20)", async () => {
+		const { TaskAgentModelPicker } = await import("@/components/task-agent-model-picker");
+		await act(async () =>
+			root.render(
+				<TaskAgentModelPicker
+					agentId={"codex" as RuntimeAgentId}
+					onAgentIdChange={() => {}}
+					clineSettings={undefined}
+					onClineSettingsChange={() => {}}
+					model={undefined}
+					onModelChange={() => {}}
+					agentOptions={NON_CLINE_AGENT_OPTIONS}
+					clineProviderOptions={[{ value: "", label: "Anthropic" }]}
+					clineModelOptions={[{ value: "", label: "Claude" }]}
+					isLoadingProviders={false}
+					isLoadingModels={false}
+					defaultAgentId={"cline" as RuntimeAgentId}
+				/>,
+			),
+		);
+
+		await openOverrideSettings();
+
+		expect(container.querySelector("#cline-chat-model-picker")).toBeNull();
+		expect(findModelInput()).not.toBeNull();
+	});
+
+	it("calls onModelChange with the typed value, and undefined when cleared", async () => {
+		const onModelChange = vi.fn();
+		const { TaskAgentModelPicker } = await import("@/components/task-agent-model-picker");
+		await act(async () =>
+			root.render(
+				<TaskAgentModelPicker
+					agentId={"codex" as RuntimeAgentId}
+					onAgentIdChange={() => {}}
+					clineSettings={undefined}
+					onClineSettingsChange={() => {}}
+					model={"gpt-5-codex"}
+					onModelChange={onModelChange}
+					agentOptions={NON_CLINE_AGENT_OPTIONS}
+					clineProviderOptions={[]}
+					clineModelOptions={[]}
+					isLoadingProviders={false}
+					isLoadingModels={false}
+					defaultAgentId={"cline" as RuntimeAgentId}
+				/>,
+			),
+		);
+
+		await openOverrideSettings();
+
+		const input = findModelInput();
+		expect(input).not.toBeNull();
+		expect(input!.value).toBe("gpt-5-codex");
+
+		await act(async () => {
+			setInputValue(input!, "claude-sonnet-4-5");
+		});
+		expect(onModelChange).toHaveBeenLastCalledWith("claude-sonnet-4-5");
+
+		await act(async () => {
+			setInputValue(input!, "");
+		});
+		expect(onModelChange).toHaveBeenLastCalledWith(undefined);
+	});
+
+	it("input value is a controlled mirror of card.model and does not preserve transient typing across an agent flip (Test 20a)", async () => {
+		const onModelChange = vi.fn();
+		const { TaskAgentModelPicker } = await import("@/components/task-agent-model-picker");
+
+		function Harness(): ReactNode {
+			const [agentId, setAgentId] = useState<RuntimeAgentId | undefined>("codex");
+			return (
+				<>
+					<button type="button" id="harness-flip-cline" onClick={() => setAgentId("cline")}>
+						flip-cline
+					</button>
+					<button type="button" id="harness-flip-codex" onClick={() => setAgentId("codex")}>
+						flip-codex
+					</button>
+					<TaskAgentModelPicker
+						agentId={agentId}
+						onAgentIdChange={(value) => setAgentId(value)}
+						clineSettings={undefined}
+						onClineSettingsChange={() => {}}
+						model={undefined}
+						onModelChange={onModelChange}
+						agentOptions={NON_CLINE_AGENT_OPTIONS}
+						clineProviderOptions={[{ value: "", label: "Anthropic" }]}
+						clineModelOptions={[{ value: "", label: "Claude" }]}
+						isLoadingProviders={false}
+						isLoadingModels={false}
+						defaultAgentId={"cline" as RuntimeAgentId}
+					/>
+				</>
+			);
+		}
+
+		await act(async () => root.render(<Harness />));
+		await openOverrideSettings();
+
+		const initialInput = findModelInput();
+		expect(initialInput).not.toBeNull();
+		expect(initialInput!.getAttribute("data-agent-id")).toBe("codex");
+
+		// Type "foo"; the harness deliberately does NOT echo the change into card.model.
+		await act(async () => {
+			setInputValue(initialInput!, "foo");
+		});
+		expect(onModelChange).toHaveBeenCalledWith("foo");
+
+		// Flip to Cline → generic input unmounts.
+		await act(async () => {
+			(document.getElementById("harness-flip-cline") as HTMLButtonElement).click();
+		});
+		expect(findModelInput()).toBeNull();
+
+		// Flip back to Codex → the input should mirror card.model (undefined → ""), NOT "foo".
+		await act(async () => {
+			(document.getElementById("harness-flip-codex") as HTMLButtonElement).click();
+		});
+		const restoredInput = findModelInput();
+		expect(restoredInput).not.toBeNull();
+		expect(restoredInput!.value).toBe("");
+		expect(restoredInput!.value).not.toBe("foo");
+	});
+
+	it("Cline → Codex → Cline restores the Cline picker state cleanly (Test 5)", async () => {
+		const { TaskAgentModelPicker } = await import("@/components/task-agent-model-picker");
+		const captured: { clineSettings: RuntimeTaskClineSettings | undefined } = { clineSettings: undefined };
+
+		function Harness(): ReactNode {
+			const [agentId, setAgentId] = useState<RuntimeAgentId | undefined>("cline");
+			const [clineSettings, setClineSettings] = useState<RuntimeTaskClineSettings | undefined>({
+				providerId: "anthropic",
+				modelId: "claude-sonnet-4-5",
+			});
+			captured.clineSettings = clineSettings;
+			return (
+				<>
+					<select id="harness-agent-select" value={agentId ?? ""} onChange={() => {}} />
+					<TaskAgentModelPicker
+						agentId={agentId}
+						onAgentIdChange={(value) => setAgentId(value)}
+						clineSettings={clineSettings}
+						onClineSettingsChange={(value) => setClineSettings(value)}
+						model={undefined}
+						onModelChange={() => {}}
+						agentOptions={NON_CLINE_AGENT_OPTIONS}
+						clineProviderOptions={[{ value: "", label: "Anthropic" }]}
+						clineModelOptions={[{ value: "", label: "Claude" }]}
+						isLoadingProviders={false}
+						isLoadingModels={false}
+						defaultAgentId={"cline" as RuntimeAgentId}
+						defaultProviderId="anthropic"
+					/>
+				</>
+			);
+		}
+
+		await act(async () => root.render(<Harness />));
+		await openOverrideSettings();
+
+		// Initially: Cline branch visible (provider trigger present), no generic Model input.
+		expect(container.querySelector("#cline-chat-model-picker")).not.toBeNull();
+		expect(findModelInput()).toBeNull();
+
+		// Flip agent to Codex via the picker's own NativeSelect — exercises the in-component
+		// onChange handler that is supposed to clear clineSettings on flip-away.
+		const agentSelects = Array.from(container.querySelectorAll("select"));
+		const pickerAgentSelect = agentSelects.find((s) => s.id !== "harness-agent-select");
+		expect(pickerAgentSelect).not.toBeUndefined();
+		await act(async () => {
+			setSelectValue(pickerAgentSelect as HTMLSelectElement, "codex");
+		});
+
+		// Cline branch gone, generic Model input present, clineSettings cleared by the picker.
+		expect(container.querySelector("#cline-chat-model-picker")).toBeNull();
+		expect(findModelInput()).not.toBeNull();
+		expect(captured.clineSettings).toBeUndefined();
+
+		// Flip back to Cline.
+		const agentSelectsAfter = Array.from(container.querySelectorAll("select"));
+		const pickerAgentSelectAfter = agentSelectsAfter.find((s) => s.id !== "harness-agent-select");
+		await act(async () => {
+			setSelectValue(pickerAgentSelectAfter as HTMLSelectElement, "");
+		});
+
+		// Cline branch back, no leftover generic Model input.
+		expect(container.querySelector("#cline-chat-model-picker")).not.toBeNull();
+		expect(findModelInput()).toBeNull();
+	});
+
+	it.each([
+		["droid", "Model selection unavailable", "Droid doesn't support model selection from Kanban yet."],
+		[
+			"kiro",
+			"Configured via ~/.kiro/agents/kanban.json",
+			"Kiro reads its model from ~/.kiro/agents/kanban.json — edit that file to change it.",
+		],
+	] as const)(
+		"renders %s as disabled, focusable-span-wrapped, with the agent-specific tooltip (Test 21)",
+		async (agentId, expectedPlaceholder, expectedTooltip) => {
+			const { TaskAgentModelPicker } = await import("@/components/task-agent-model-picker");
+			await act(async () =>
+				root.render(
+					<TaskAgentModelPicker
+						agentId={agentId as RuntimeAgentId}
+						onAgentIdChange={() => {}}
+						clineSettings={undefined}
+						onClineSettingsChange={() => {}}
+						model={undefined}
+						onModelChange={() => {}}
+						agentOptions={NON_CLINE_AGENT_OPTIONS}
+						clineProviderOptions={[]}
+						clineModelOptions={[]}
+						isLoadingProviders={false}
+						isLoadingModels={false}
+						defaultAgentId={"cline" as RuntimeAgentId}
+					/>,
+				),
+			);
+
+			await openOverrideSettings();
+
+			const input = findModelInput();
+			expect(input).not.toBeNull();
+			expect(input!.getAttribute("data-agent-id")).toBe(agentId);
+			expect(input!.disabled).toBe(true);
+			expect(input!.getAttribute("aria-disabled")).toBe("true");
+			expect(input!.placeholder).toBe(expectedPlaceholder);
+
+			// Radix-Tooltip-firing wrapper: a focusable <span tabIndex={0}> directly enclosing the input.
+			const wrapper = input!.parentElement;
+			expect(wrapper).not.toBeNull();
+			expect(wrapper!.tagName).toBe("SPAN");
+			expect(wrapper!.getAttribute("tabindex")).toBe("0");
+
+			// Tooltip is mocked to expose its content via data-tooltip-content; assert it equals the
+			// literal copy from AGENT_MODEL_ROW_SPECS (single source of truth).
+			const tooltipNode = wrapper!.closest('[data-testid="tooltip"]');
+			expect(tooltipNode).not.toBeNull();
+			expect(tooltipNode!.getAttribute("data-tooltip-content")).toBe(expectedTooltip);
+		},
+	);
+
+	it("preserves a previously stored card.model value in the disabled Droid/Kiro input", async () => {
+		const { TaskAgentModelPicker } = await import("@/components/task-agent-model-picker");
+		await act(async () =>
+			root.render(
+				<TaskAgentModelPicker
+					agentId={"droid" as RuntimeAgentId}
+					onAgentIdChange={() => {}}
+					clineSettings={undefined}
+					onClineSettingsChange={() => {}}
+					model={"some-stored-model"}
+					onModelChange={() => {}}
+					agentOptions={NON_CLINE_AGENT_OPTIONS}
+					clineProviderOptions={[]}
+					clineModelOptions={[]}
+					isLoadingProviders={false}
+					isLoadingModels={false}
+					defaultAgentId={"cline" as RuntimeAgentId}
+				/>,
+			),
+		);
+
+		await openOverrideSettings();
+
+		const input = findModelInput();
+		expect(input).not.toBeNull();
+		expect(input!.value).toBe("some-stored-model");
+	});
+
+	it("exposes AGENT_MODEL_ROW_SPECS as the single source of truth for placeholders + tooltips", async () => {
+		const { AGENT_MODEL_ROW_SPECS } = await import("@/components/task-agent-model-picker");
+		expect(AGENT_MODEL_ROW_SPECS.codex.placeholder).toBe("e.g. gpt-5-codex");
+		expect(AGENT_MODEL_ROW_SPECS.claude.placeholder).toBe("e.g. sonnet");
+		expect(AGENT_MODEL_ROW_SPECS.gemini.placeholder).toBe("e.g. gemini-2.5-flash");
+		expect(AGENT_MODEL_ROW_SPECS.opencode.placeholder).toBe("provider/model — e.g. anthropic/claude-sonnet-4-5");
+		expect(AGENT_MODEL_ROW_SPECS.opencode.tooltip).toBe("Use provider/model — e.g. anthropic/claude-sonnet-4-5.");
+		expect(AGENT_MODEL_ROW_SPECS.droid.tooltip).toBe("Droid doesn't support model selection from Kanban yet.");
+		expect(AGENT_MODEL_ROW_SPECS.droid.disabled).toBe(true);
+		expect(AGENT_MODEL_ROW_SPECS.kiro.tooltip).toBe(
+			"Kiro reads its model from ~/.kiro/agents/kanban.json — edit that file to change it.",
+		);
+		expect(AGENT_MODEL_ROW_SPECS.kiro.disabled).toBe(true);
 	});
 });

@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { RuntimeConfigState } from "../../../src/config/runtime-config";
-import type { RuntimeTaskSessionSummary } from "../../../src/core/api-contract";
+import type { RuntimeAgentId, RuntimeTaskSessionSummary } from "../../../src/core/api-contract";
 
 const agentRegistryMocks = vi.hoisted(() => ({
 	resolveAgentCommand: vi.fn(),
@@ -1082,6 +1082,58 @@ describe("createRuntimeApi startTaskSession", () => {
 				images,
 			}),
 		);
+		expect(clineTaskSessionService.startTaskSession).not.toHaveBeenCalled();
+	});
+
+	// Test 18: CLI→TRPC plumbing for the generic `model` field. The CLI's `task start`
+	// builds a mutate body that carries `model: task.model`; this test verifies the
+	// runtime-api accepts and processes that body without rejecting it. (The cascade
+	// resolution and per-adapter wiring are covered by separate tests.)
+	it("accepts a startTaskSession body that carries the generic model field", async () => {
+		taskWorktreeMocks.resolveTaskCwd.mockResolvedValue("/tmp/existing-worktree");
+		agentRegistryMocks.resolveAgentCommand.mockReturnValue({
+			agentId: "codex",
+			label: "OpenAI Codex",
+			command: "codex",
+			binary: "codex",
+			args: [],
+		});
+
+		const terminalManager = {
+			startTaskSession: vi.fn(async () => createSummary({ agentId: "codex" })),
+			applyTurnCheckpoint: vi.fn(),
+		};
+		const clineTaskSessionService = createClineTaskSessionServiceMock();
+		const api = createRuntimeApi({
+			getActiveWorkspaceId: vi.fn(() => "workspace-1"),
+			loadScopedRuntimeConfig: vi.fn(async () => {
+				const runtimeConfigState = createRuntimeConfigState();
+				runtimeConfigState.selectedAgentId = "codex";
+				return runtimeConfigState;
+			}),
+			setActiveRuntimeConfig: vi.fn(),
+			getScopedTerminalManager: vi.fn(async () => terminalManager as never),
+			getScopedClineTaskSessionService: vi.fn(async () => clineTaskSessionService as never),
+			resolveInteractiveShellCommand: vi.fn(),
+			runCommand: vi.fn(),
+		});
+
+		const response = await api.startTaskSession(
+			{
+				workspaceId: "workspace-1",
+				workspacePath: "/tmp/repo",
+			},
+			{
+				taskId: "task-1",
+				baseRef: "main",
+				prompt: "Run with model override",
+				agentId: "codex",
+				model: "gpt-5.4",
+			},
+		);
+
+		expect(response.ok).toBe(true);
+		expect(terminalManager.startTaskSession).toHaveBeenCalledTimes(1);
 		expect(clineTaskSessionService.startTaskSession).not.toHaveBeenCalled();
 	});
 
@@ -2557,6 +2609,512 @@ describe("createRuntimeApi startTaskSession", () => {
 			}
 			rmSync(tempHome, { recursive: true, force: true });
 		}
+	});
+
+	// Test 1: Cline path drops body.model — argument shape preserved.
+	// Verified via the downstream observable (clineTaskSessionService.startTaskSession),
+	// which receives the resolveLaunchConfig output. If a future PR wired body.model into
+	// any resolveLaunchConfig override, the leaked value would surface in these args.
+	it("drops body.model and preserves clineSettings overrides on the Cline path", async () => {
+		taskWorktreeMocks.resolveTaskCwd.mockResolvedValue("/tmp/existing-worktree");
+		agentRegistryMocks.resolveAgentCommand.mockReturnValue(null);
+		setSelectedProviderSettings({
+			provider: "anthropic",
+			model: "claude-sonnet-4-6",
+			apiKey: "anthropic-api-key",
+		});
+
+		const terminalManager = {
+			startTaskSession: vi.fn(async () => createSummary()),
+			applyTurnCheckpoint: vi.fn(),
+		};
+		const clineTaskSessionService = createClineTaskSessionServiceMock();
+		clineTaskSessionService.startTaskSession.mockResolvedValue(createSummary({ agentId: "cline", pid: null }));
+
+		const api = createRuntimeApi({
+			getActiveWorkspaceId: vi.fn(() => "workspace-1"),
+			loadScopedRuntimeConfig: vi.fn(async () => {
+				const runtimeConfigState = createRuntimeConfigState();
+				runtimeConfigState.selectedAgentId = "cline";
+				return runtimeConfigState;
+			}),
+			setActiveRuntimeConfig: vi.fn(),
+			getScopedTerminalManager: vi.fn(async () => terminalManager as never),
+			getScopedClineTaskSessionService: vi.fn(async () => clineTaskSessionService as never),
+			resolveInteractiveShellCommand: vi.fn(),
+			runCommand: vi.fn(),
+		});
+
+		const sentinel = "SENTINEL_BODY_MODEL_MUST_NOT_LEAK_TO_CLINE";
+		const response = await api.startTaskSession(
+			{
+				workspaceId: "workspace-1",
+				workspacePath: "/tmp/repo",
+			},
+			{
+				taskId: "task-1",
+				baseRef: "main",
+				prompt: "Cline task with overrides",
+				model: sentinel,
+				clineSettings: {
+					modelId: "anthropic/claude-opus-4.6",
+					reasoningEffort: "high",
+				},
+			},
+		);
+
+		expect(response.ok).toBe(true);
+		expect(clineTaskSessionService.startTaskSession).toHaveBeenCalledWith(
+			expect.objectContaining({
+				providerId: "anthropic",
+				modelId: "anthropic/claude-opus-4.6",
+				reasoningEffort: "high",
+			}),
+		);
+		expect(terminalManager.startTaskSession).not.toHaveBeenCalled();
+		// body.model never reaches the Cline launch — verifies the byte-identical guarantee.
+		const clineCalls = JSON.stringify(clineTaskSessionService.startTaskSession.mock.calls);
+		expect(clineCalls.includes(sentinel)).toBe(false);
+	});
+
+	// Test 2: Cline rebind — non-Cline body.agentId with a persisted Cline session resurrects.
+	// useClinePath flips false→true at the L209 probe; resolvedModel must remain undefined so
+	// body.model is NOT piped into Cline.
+	it("rebinds non-Cline cards with a persisted Cline session and still drops body.model", async () => {
+		taskWorktreeMocks.resolveTaskCwd.mockResolvedValue("/tmp/existing-worktree");
+		agentRegistryMocks.resolveAgentCommand.mockReturnValue({
+			agentId: "codex",
+			label: "OpenAI Codex",
+			command: "codex",
+			binary: "codex",
+			args: [],
+		});
+		setSelectedProviderSettings({
+			provider: "anthropic",
+			model: "claude-sonnet-4-6",
+			apiKey: "anthropic-api-key",
+		});
+
+		const terminalManager = {
+			getSummary: vi.fn(() => null),
+			startTaskSession: vi.fn(async () => createSummary({ agentId: "codex" })),
+			applyTurnCheckpoint: vi.fn(),
+		};
+		const clineTaskSessionService = createClineTaskSessionServiceMock();
+		clineTaskSessionService.rebindPersistedTaskSession.mockResolvedValue(
+			createSummary({ agentId: "cline", pid: null }),
+		);
+		clineTaskSessionService.startTaskSession.mockResolvedValue(createSummary({ agentId: "cline", pid: null }));
+
+		const api = createRuntimeApi({
+			getActiveWorkspaceId: vi.fn(() => "workspace-1"),
+			loadScopedRuntimeConfig: vi.fn(async () => {
+				const runtimeConfigState = createRuntimeConfigState();
+				runtimeConfigState.selectedAgentId = "codex";
+				runtimeConfigState.agentModelDefaults = { codex: "codex-default-must-not-leak" };
+				return runtimeConfigState;
+			}),
+			setActiveRuntimeConfig: vi.fn(),
+			getScopedTerminalManager: vi.fn(async () => terminalManager as never),
+			getScopedClineTaskSessionService: vi.fn(async () => clineTaskSessionService as never),
+			resolveInteractiveShellCommand: vi.fn(),
+			runCommand: vi.fn(),
+		});
+
+		const sentinel = "SENTINEL_REBIND_BODY_MODEL_MUST_NOT_LEAK";
+		const response = await api.startTaskSession(
+			{
+				workspaceId: "workspace-1",
+				workspacePath: "/tmp/repo",
+			},
+			{
+				taskId: "task-1",
+				baseRef: "main",
+				prompt: "Resume Codex card with persisted Cline session",
+				agentId: "codex",
+				model: sentinel,
+				resumeFromTrash: true,
+			},
+		);
+
+		expect(response.ok).toBe(true);
+		// Cline path is taken because the persisted Cline session resurrected.
+		expect(clineTaskSessionService.rebindPersistedTaskSession).toHaveBeenCalledWith("task-1");
+		expect(clineTaskSessionService.startTaskSession).toHaveBeenCalled();
+		expect(terminalManager.startTaskSession).not.toHaveBeenCalled();
+		// Neither body.model nor the Codex agentModelDefault leak into the Cline launch.
+		const clineCalls = JSON.stringify(clineTaskSessionService.startTaskSession.mock.calls);
+		expect(clineCalls.includes(sentinel)).toBe(false);
+		expect(clineCalls.includes("codex-default-must-not-leak")).toBe(false);
+	});
+
+	// Test 3: persisted Cline cards launch with the exact clineSettings.modelId (no override drift).
+	it("launches persisted Cline cards with clineSettings.modelId verbatim", async () => {
+		taskWorktreeMocks.resolveTaskCwd.mockResolvedValue("/tmp/existing-worktree");
+		agentRegistryMocks.resolveAgentCommand.mockReturnValue(null);
+		setSelectedProviderSettings({
+			provider: "anthropic",
+			model: "claude-sonnet-4-6",
+			apiKey: "anthropic-api-key",
+		});
+
+		const clineTaskSessionService = createClineTaskSessionServiceMock();
+		clineTaskSessionService.startTaskSession.mockResolvedValue(createSummary({ agentId: "cline", pid: null }));
+
+		const api = createRuntimeApi({
+			getActiveWorkspaceId: vi.fn(() => "workspace-1"),
+			loadScopedRuntimeConfig: vi.fn(async () => {
+				const runtimeConfigState = createRuntimeConfigState();
+				runtimeConfigState.selectedAgentId = "cline";
+				return runtimeConfigState;
+			}),
+			setActiveRuntimeConfig: vi.fn(),
+			getScopedTerminalManager: vi.fn(
+				async () => ({ startTaskSession: vi.fn(), applyTurnCheckpoint: vi.fn() }) as never,
+			),
+			getScopedClineTaskSessionService: vi.fn(async () => clineTaskSessionService as never),
+			resolveInteractiveShellCommand: vi.fn(),
+			runCommand: vi.fn(),
+		});
+
+		const response = await api.startTaskSession(
+			{
+				workspaceId: "workspace-1",
+				workspacePath: "/tmp/repo",
+			},
+			{
+				taskId: "task-1",
+				baseRef: "main",
+				prompt: "Cline with persisted modelId",
+				clineSettings: {
+					modelId: "anthropic/claude-opus-4.6",
+				},
+			},
+		);
+
+		expect(response.ok).toBe(true);
+		expect(clineTaskSessionService.startTaskSession).toHaveBeenCalledWith(
+			expect.objectContaining({
+				modelId: "anthropic/claude-opus-4.6",
+			}),
+		);
+	});
+
+	// Test 4: Cline cards with no per-card override resolve through the global Cline provider settings.
+	it("resolves Cline launch through the global provider settings when no card override is set", async () => {
+		taskWorktreeMocks.resolveTaskCwd.mockResolvedValue("/tmp/existing-worktree");
+		agentRegistryMocks.resolveAgentCommand.mockReturnValue(null);
+		setSelectedProviderSettings({
+			provider: "anthropic",
+			model: "claude-sonnet-4-6",
+			apiKey: "anthropic-api-key",
+		});
+
+		const clineTaskSessionService = createClineTaskSessionServiceMock();
+		clineTaskSessionService.startTaskSession.mockResolvedValue(createSummary({ agentId: "cline", pid: null }));
+
+		const api = createRuntimeApi({
+			getActiveWorkspaceId: vi.fn(() => "workspace-1"),
+			loadScopedRuntimeConfig: vi.fn(async () => {
+				const runtimeConfigState = createRuntimeConfigState();
+				runtimeConfigState.selectedAgentId = "cline";
+				return runtimeConfigState;
+			}),
+			setActiveRuntimeConfig: vi.fn(),
+			getScopedTerminalManager: vi.fn(
+				async () => ({ startTaskSession: vi.fn(), applyTurnCheckpoint: vi.fn() }) as never,
+			),
+			getScopedClineTaskSessionService: vi.fn(async () => clineTaskSessionService as never),
+			resolveInteractiveShellCommand: vi.fn(),
+			runCommand: vi.fn(),
+		});
+
+		const response = await api.startTaskSession(
+			{
+				workspaceId: "workspace-1",
+				workspacePath: "/tmp/repo",
+			},
+			{
+				taskId: "task-1",
+				baseRef: "main",
+				prompt: "Cline with no per-card overrides",
+			},
+		);
+
+		expect(response.ok).toBe(true);
+		expect(clineTaskSessionService.startTaskSession).toHaveBeenCalledWith(
+			expect.objectContaining({
+				providerId: "anthropic",
+				modelId: "claude-sonnet-4-6",
+				apiKey: "anthropic-api-key",
+			}),
+		);
+	});
+
+	describe("model resolution cascade", () => {
+		function setupCodexCascade(options: {
+			agentModelDefaults?: Partial<Record<Exclude<RuntimeAgentId, "cline">, string>>;
+		}): {
+			api: ReturnType<typeof createRuntimeApi>;
+			terminalManager: {
+				getSummary?: ReturnType<typeof vi.fn>;
+				startTaskSession: ReturnType<typeof vi.fn>;
+				applyTurnCheckpoint: ReturnType<typeof vi.fn>;
+			};
+			clineTaskSessionService: ReturnType<typeof createClineTaskSessionServiceMock>;
+		} {
+			taskWorktreeMocks.resolveTaskCwd.mockResolvedValue("/tmp/existing-worktree");
+			agentRegistryMocks.resolveAgentCommand.mockReturnValue({
+				agentId: "codex",
+				label: "OpenAI Codex",
+				command: "codex",
+				binary: "codex",
+				args: [],
+			});
+
+			const terminalManager = {
+				getSummary: vi.fn(() => null),
+				startTaskSession: vi.fn(async () => createSummary({ agentId: "codex" })),
+				applyTurnCheckpoint: vi.fn(),
+			};
+			const clineTaskSessionService = createClineTaskSessionServiceMock();
+			const api = createRuntimeApi({
+				getActiveWorkspaceId: vi.fn(() => "workspace-1"),
+				loadScopedRuntimeConfig: vi.fn(async () => {
+					const runtimeConfigState = createRuntimeConfigState();
+					runtimeConfigState.selectedAgentId = "codex";
+					if (options.agentModelDefaults !== undefined) {
+						runtimeConfigState.agentModelDefaults = options.agentModelDefaults;
+					}
+					return runtimeConfigState;
+				}),
+				setActiveRuntimeConfig: vi.fn(),
+				getScopedTerminalManager: vi.fn(async () => terminalManager as never),
+				getScopedClineTaskSessionService: vi.fn(async () => clineTaskSessionService as never),
+				resolveInteractiveShellCommand: vi.fn(),
+				runCommand: vi.fn(),
+			});
+
+			return { api, terminalManager, clineTaskSessionService };
+		}
+
+		// Test 7 (4 cases): cascade matrix — no model/no default → undefined; default-only → from default;
+		// card-only → from card; both → card wins.
+		it("resolves model: undefined when neither card nor default is set", async () => {
+			const { api, terminalManager } = setupCodexCascade({});
+
+			const response = await api.startTaskSession(
+				{ workspaceId: "workspace-1", workspacePath: "/tmp/repo" },
+				{ taskId: "task-1", baseRef: "main", prompt: "go" },
+			);
+
+			expect(response.ok).toBe(true);
+			expect(terminalManager.startTaskSession).toHaveBeenCalledWith(
+				expect.objectContaining({ agentId: "codex", model: undefined }),
+			);
+		});
+
+		it("resolves model from agentModelDefaults when no card override is set", async () => {
+			const { api, terminalManager } = setupCodexCascade({
+				agentModelDefaults: { codex: "gpt-5-codex" },
+			});
+
+			const response = await api.startTaskSession(
+				{ workspaceId: "workspace-1", workspacePath: "/tmp/repo" },
+				{ taskId: "task-1", baseRef: "main", prompt: "go" },
+			);
+
+			expect(response.ok).toBe(true);
+			expect(terminalManager.startTaskSession).toHaveBeenCalledWith(
+				expect.objectContaining({ agentId: "codex", model: "gpt-5-codex" }),
+			);
+		});
+
+		it("resolves model from card override when no default is set", async () => {
+			const { api, terminalManager } = setupCodexCascade({});
+
+			const response = await api.startTaskSession(
+				{ workspaceId: "workspace-1", workspacePath: "/tmp/repo" },
+				{ taskId: "task-1", baseRef: "main", prompt: "go", model: "card-codex-model" },
+			);
+
+			expect(response.ok).toBe(true);
+			expect(terminalManager.startTaskSession).toHaveBeenCalledWith(
+				expect.objectContaining({ agentId: "codex", model: "card-codex-model" }),
+			);
+		});
+
+		it("prefers card override when both card and default are set", async () => {
+			const { api, terminalManager } = setupCodexCascade({
+				agentModelDefaults: { codex: "default-codex-model" },
+			});
+
+			const response = await api.startTaskSession(
+				{ workspaceId: "workspace-1", workspacePath: "/tmp/repo" },
+				{ taskId: "task-1", baseRef: "main", prompt: "go", model: "card-codex-model" },
+			);
+
+			expect(response.ok).toBe(true);
+			expect(terminalManager.startTaskSession).toHaveBeenCalledWith(
+				expect.objectContaining({ agentId: "codex", model: "card-codex-model" }),
+			);
+		});
+
+		// 7a-v: trash-restore live-read — resolved value follows the CURRENT card.model
+		// across resumes (no snapshotting between launches) AND must NOT leak into the
+		// serialized terminal summary returned to the client. Two-call shape pins the
+		// live-read claim: a future PR that snapshots `model` at first launch and
+		// replays it on resume would fail the second-call assertion.
+		// JSON.stringify check (vs. literal-key) catches leaks under any future summary
+		// field — `summary.modelId`, `summary.resolvedModel`, etc.
+		it("live-reads card.model on each trash-restore and never snapshots it into the summary", async () => {
+			const sentinelOne = "SENTINEL_RESUME_ONE_MUST_NOT_LEAK_TO_SUMMARY";
+			const sentinelTwo = "SENTINEL_RESUME_TWO_MUST_NOT_LEAK_TO_SUMMARY";
+			const { api, terminalManager } = setupCodexCascade({});
+
+			const firstResume = await api.startTaskSession(
+				{ workspaceId: "workspace-1", workspacePath: "/tmp/repo" },
+				{
+					taskId: "task-1",
+					baseRef: "main",
+					prompt: "First trash-restore",
+					model: sentinelOne,
+					resumeFromTrash: true,
+				},
+			);
+
+			const secondResume = await api.startTaskSession(
+				{ workspaceId: "workspace-1", workspacePath: "/tmp/repo" },
+				{
+					taskId: "task-1",
+					baseRef: "main",
+					prompt: "Second trash-restore with mutated card.model",
+					model: sentinelTwo,
+					resumeFromTrash: true,
+				},
+			);
+
+			expect(firstResume.ok).toBe(true);
+			expect(secondResume.ok).toBe(true);
+			expect(terminalManager.startTaskSession).toHaveBeenCalledTimes(2);
+			// Each launch reflects the current body.model — no caching / snapshot replay.
+			expect(terminalManager.startTaskSession).toHaveBeenNthCalledWith(
+				1,
+				expect.objectContaining({ model: sentinelOne, resumeFromTrash: true }),
+			);
+			expect(terminalManager.startTaskSession).toHaveBeenNthCalledWith(
+				2,
+				expect.objectContaining({ model: sentinelTwo, resumeFromTrash: true }),
+			);
+			// Neither sentinel surfaces under ANY field in the summary returned to the client.
+			expect(JSON.stringify(firstResume.summary).includes(sentinelOne)).toBe(false);
+			expect(JSON.stringify(secondResume.summary).includes(sentinelTwo)).toBe(false);
+		});
+
+		// 7a-vi: Cline byte-identical sentinel — body.model on the Cline path must never leak
+		// into resolveLaunchConfig (verified via the downstream observable, since modelIdOverride
+		// flows through to clineTaskSessionService.startTaskSession.modelId).
+		it("never threads body.model into the Cline launch path", async () => {
+			taskWorktreeMocks.resolveTaskCwd.mockResolvedValue("/tmp/existing-worktree");
+			agentRegistryMocks.resolveAgentCommand.mockReturnValue(null);
+			setSelectedProviderSettings({
+				provider: "anthropic",
+				model: "claude-sonnet-4-6",
+				apiKey: "anthropic-api-key",
+			});
+
+			const clineTaskSessionService = createClineTaskSessionServiceMock();
+			clineTaskSessionService.startTaskSession.mockResolvedValue(createSummary({ agentId: "cline", pid: null }));
+			const terminalManager = {
+				startTaskSession: vi.fn(async () => createSummary()),
+				applyTurnCheckpoint: vi.fn(),
+			};
+
+			const api = createRuntimeApi({
+				getActiveWorkspaceId: vi.fn(() => "workspace-1"),
+				loadScopedRuntimeConfig: vi.fn(async () => {
+					const runtimeConfigState = createRuntimeConfigState();
+					runtimeConfigState.selectedAgentId = "cline";
+					return runtimeConfigState;
+				}),
+				setActiveRuntimeConfig: vi.fn(),
+				getScopedTerminalManager: vi.fn(async () => terminalManager as never),
+				getScopedClineTaskSessionService: vi.fn(async () => clineTaskSessionService as never),
+				resolveInteractiveShellCommand: vi.fn(),
+				runCommand: vi.fn(),
+			});
+
+			const sentinel = "SENTINEL_VALUE_THAT_MUST_NOT_LEAK";
+			const response = await api.startTaskSession(
+				{ workspaceId: "workspace-1", workspacePath: "/tmp/repo" },
+				{
+					taskId: "task-1",
+					baseRef: "main",
+					prompt: "Cline path with sentinel body.model",
+					model: sentinel,
+				},
+			);
+
+			expect(response.ok).toBe(true);
+			expect(clineTaskSessionService.startTaskSession).toHaveBeenCalled();
+			expect(terminalManager.startTaskSession).not.toHaveBeenCalled();
+			// resolveLaunchConfig output flows verbatim into clineTaskSessionService.startTaskSession,
+			// so absence here is sufficient evidence that body.model never reached resolveLaunchConfig.
+			const clineCalls = JSON.stringify(clineTaskSessionService.startTaskSession.mock.calls);
+			expect(clineCalls.includes(sentinel)).toBe(false);
+		});
+
+		// 7a-vii: agent-switch lifecycle — flipping card.agentId from Codex to Claude leaves
+		// card.model (set under Codex) as-is; no auto-clear. The card-detail header is the
+		// user-visible compensation. Here we model the post-flip launch and verify the resolved
+		// model is the still-set card value, surfaced under the new agent.
+		it("preserves card.model across agent-switch (no auto-clear)", async () => {
+			taskWorktreeMocks.resolveTaskCwd.mockResolvedValue("/tmp/existing-worktree");
+			agentRegistryMocks.resolveAgentCommand.mockReturnValue({
+				agentId: "claude",
+				label: "Claude Code",
+				command: "claude",
+				binary: "claude",
+				args: [],
+			});
+
+			const terminalManager = {
+				startTaskSession: vi.fn(async () => createSummary({ agentId: "claude" })),
+				applyTurnCheckpoint: vi.fn(),
+			};
+			const clineTaskSessionService = createClineTaskSessionServiceMock();
+			const api = createRuntimeApi({
+				getActiveWorkspaceId: vi.fn(() => "workspace-1"),
+				loadScopedRuntimeConfig: vi.fn(async () => {
+					const runtimeConfigState = createRuntimeConfigState();
+					runtimeConfigState.selectedAgentId = "claude";
+					return runtimeConfigState;
+				}),
+				setActiveRuntimeConfig: vi.fn(),
+				getScopedTerminalManager: vi.fn(async () => terminalManager as never),
+				getScopedClineTaskSessionService: vi.fn(async () => clineTaskSessionService as never),
+				resolveInteractiveShellCommand: vi.fn(),
+				runCommand: vi.fn(),
+			});
+
+			// card.model was set under Codex; agent has now been flipped to Claude. The runtime
+			// receives the (still-set) card.model and surfaces it on the Claude launch as-is.
+			const response = await api.startTaskSession(
+				{ workspaceId: "workspace-1", workspacePath: "/tmp/repo" },
+				{
+					taskId: "task-1",
+					baseRef: "main",
+					prompt: "Post-flip launch",
+					agentId: "claude",
+					model: "gpt-5-codex",
+				},
+			);
+
+			expect(response.ok).toBe(true);
+			expect(terminalManager.startTaskSession).toHaveBeenCalledWith(
+				expect.objectContaining({ agentId: "claude", model: "gpt-5-codex" }),
+			);
+		});
 	});
 });
 
