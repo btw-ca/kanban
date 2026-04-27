@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.1.65]
+
+- Per-task cost and token badges on the board card for Cline, Codex, and Claude Code sessions; computed and stored locally (never transmitted to Cline, OpenAI, or Anthropic) and persisted across restarts.
+- Codex cost tracking requires Codex CLI 0.98.0 or newer; routed providers (Bedrock, Vertex, OpenRouter, Azure) are priced at upstream rates and may under-count by ~10%; unknown models show a token count only.
+
 ## [0.1.64]
 
 - Multi-line diff comments: Shift+click to select a range of lines, click the line number to open the comment box, and comments now include file path, line number, and column context

@@ -85,6 +85,13 @@ export interface ClineSdkIterationEndEvent {
 	toolCallCount: number;
 }
 
+/**
+ * Cache-token field asymmetry: `cacheReadTokens` / `cacheWriteTokens` are
+ * per-event deltas for this single usage event, while sibling `total*` fields
+ * (`totalInputTokens`, `totalOutputTokens`, `totalCost`) are running totals
+ * across the session. Do NOT read `cacheReadTokens` directly as a cumulative
+ * value — accumulate via `accumulateUsageTotals` from `@clinebot/core` instead.
+ */
 export interface ClineSdkUsageEvent {
 	type: "usage";
 	inputTokens: number;
