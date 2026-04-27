@@ -82,6 +82,8 @@ import type {
 	RuntimeTaskSessionStopResponse,
 	RuntimeTaskWorkspaceInfoRequest,
 	RuntimeTaskWorkspaceInfoResponse,
+	RuntimeUsageIngestRequest,
+	RuntimeUsageIngestResponse,
 	RuntimeWorkspaceChangesRequest,
 	RuntimeWorkspaceChangesResponse,
 	RuntimeWorkspaceFileSearchRequest,
@@ -182,6 +184,8 @@ import {
 	runtimeWorktreeDeleteResponseSchema,
 	runtimeWorktreeEnsureRequestSchema,
 	runtimeWorktreeEnsureResponseSchema,
+	usageIngestRequestSchema,
+	usageIngestResponseSchema,
 } from "../core/api-contract";
 
 export interface RuntimeTrpcWorkspaceScope {
@@ -363,6 +367,9 @@ export interface RuntimeTrpcContext {
 	};
 	hooksApi: {
 		ingest: (input: RuntimeHookIngestRequest) => Promise<RuntimeHookIngestResponse>;
+	};
+	usageApi: {
+		ingest: (input: RuntimeUsageIngestRequest) => Promise<RuntimeUsageIngestResponse>;
 	};
 }
 
@@ -710,6 +717,12 @@ export const runtimeAppRouter = t.router({
 			.output(runtimeHookIngestResponseSchema)
 			.mutation(async ({ ctx, input }) => {
 				return await ctx.hooksApi.ingest(input);
+			}),
+		usageIngest: t.procedure
+			.input(usageIngestRequestSchema)
+			.output(usageIngestResponseSchema)
+			.mutation(async ({ ctx, input }) => {
+				return await ctx.usageApi.ingest(input);
 			}),
 	}),
 });

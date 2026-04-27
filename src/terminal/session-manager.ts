@@ -8,8 +8,10 @@ import type {
 	RuntimeTaskSessionState,
 	RuntimeTaskSessionSummary,
 	RuntimeTaskTurnCheckpoint,
+	RuntimeTaskUsage,
 } from "../core/api-contract";
-import { createDefaultSummary } from "../core/runtime-task-session-summary";
+import { createDefaultSummary, replaceTaskUsage } from "../core/runtime-task-session-summary";
+import { runtimeLogger } from "../server/runtime-logger";
 import {
 	type AgentAdapterLaunchInput,
 	type AgentOutputTransitionDetector,
@@ -850,6 +852,102 @@ export class TerminalSessionManager implements TerminalSessionService {
 			lastHookAt: now(),
 			latestHookActivity: next,
 		});
+		if (entry.active) {
+			for (const listener of entry.listeners.values()) {
+				listener.onState?.(cloneSummary(summary));
+			}
+		}
+		this.emitSummary(summary);
+		return cloneSummary(summary);
+	}
+
+	/**
+	 * Replace `summary.usage` for `taskId` with the cumulative-totals payload
+	 * `usage`, broadcasting iff the payload represents a real change.
+	 *
+	 * Cumulative-replace semantics: callers pass cumulative absolute totals;
+	 * this method REPLACES `summary.usage` via `replaceTaskUsage`, never
+	 * accumulates or merges field-by-field. Never flips `state` /
+	 * `reviewReason` / `lastOutputAt` / `lastHookAt`.
+	 *
+	 * Emit-sites: `cline-event-adapter.ts` (Cline, in-process direct via
+	 * emitSummary), `codex-hook-events.ts` (Codex, via tRPC `hooks.usageIngest`),
+	 * `commands/hooks.ts` (Claude, via tRPC `hooks.usageIngest`).
+	 *
+	 * Synchronous-only: this method body MUST NOT contain `await`. Concurrent
+	 * calls are serialized by the JS event loop; the no-op short-circuit's
+	 * atomicity depends on this. (The tRPC route handler around it is
+	 * necessarily async — that is fine. Pricing resolution must happen BEFORE
+	 * invoking this method, not inside it.)
+	 *
+	 * No-op short-circuit (`didChange`): emit only when one of these SEVEN
+	 * fields differs from the existing `summary.usage`:
+	 *   inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens,
+	 *   totalCost (strict `===`, INCLUDING null-vs-0 — UI branches on
+	 *   `totalCost != null`, so a `null → 0` no-op would leave the wrong
+	 *   badge on screen until the next legitimate emit), costSource, modelId.
+	 *   EXCLUDE `lastUpdatedAt` from the comparison — every parser tick stamps
+	 *   a fresh time; comparing it would defeat the short-circuit.
+	 *
+	 * No-op return value: returns the existing summary clone (NOT null /
+	 * undefined) so tRPC callers that expect a non-null return don't crash on
+	 * identical re-emission.
+	 *
+	 * No-signal entry guard: when all token counts are zero AND
+	 * (`totalCost == null || totalCost === 0`), return existing summary.
+	 *
+	 * Monotonic-skip guard (Codex out-of-process only): if
+	 * `(prev.totalCost ?? 0) > 0 && (next.totalCost ?? 0) < (prev.totalCost ?? 0)`,
+	 * fire `warnOnce("usage.regress")` and return previous. NORMALIZED with
+	 * `?? 0` because direction-detection must read honestly. Do NOT unify
+	 * with the no-op short-circuit above (which uses strict `===` so
+	 * `null → 0` is detected as a real change).
+	 */
+	applyTaskUsage(taskId: string, usage: RuntimeTaskUsage): RuntimeTaskSessionSummary | null {
+		const entry = this.entries.get(taskId);
+		if (!entry) {
+			return null;
+		}
+
+		const noSignal =
+			usage.inputTokens === 0 &&
+			usage.outputTokens === 0 &&
+			usage.cacheReadTokens === 0 &&
+			usage.cacheWriteTokens === 0 &&
+			(usage.totalCost == null || usage.totalCost === 0);
+		if (noSignal) {
+			return cloneSummary(entry.summary);
+		}
+
+		const previous = entry.summary.usage;
+		// Monotonic-skip guard: cost regressed for the same taskId. Cost-only
+		// by design — token-only regression without cost regression implies
+		// same-model out-of-order delivery from the watcher; the next correct
+		// emission supersedes the regressed reading within ~1 turn. Normalized
+		// with `?? 0` because `null → 0` and `0 → null` are NOT regressions.
+		if (previous && (previous.totalCost ?? 0) > 0 && (usage.totalCost ?? 0) < (previous.totalCost ?? 0)) {
+			runtimeLogger.warnOnce("usage.regress", { taskId });
+			return cloneSummary(entry.summary);
+		}
+
+		// No-op short-circuit: 7 fields, EXCLUDING `lastUpdatedAt`.
+		// `totalCost` uses strict `===` (null-vs-0 is a real change for the UI);
+		// divergent from monotonic-skip's `?? 0` normalization above by design.
+		const didChange =
+			!previous ||
+			previous.inputTokens !== usage.inputTokens ||
+			previous.outputTokens !== usage.outputTokens ||
+			previous.cacheReadTokens !== usage.cacheReadTokens ||
+			previous.cacheWriteTokens !== usage.cacheWriteTokens ||
+			previous.totalCost !== usage.totalCost ||
+			previous.costSource !== usage.costSource ||
+			previous.modelId !== usage.modelId;
+		if (!didChange) {
+			return cloneSummary(entry.summary);
+		}
+
+		entry.summary = replaceTaskUsage(entry.summary, usage);
+		const summary = entry.summary;
 		if (entry.active) {
 			for (const listener of entry.listeners.values()) {
 				listener.onState?.(cloneSummary(summary));

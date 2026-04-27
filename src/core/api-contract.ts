@@ -1309,8 +1309,8 @@ export const usageIngestRequestSchema = z
 	});
 export type RuntimeUsageIngestRequest = z.infer<typeof usageIngestRequestSchema>;
 
-export const runtimeUsageIngestResponseSchema = z.object({
+export const usageIngestResponseSchema = z.object({
 	ok: z.boolean(),
 	error: z.string().optional(),
 });
-export type RuntimeUsageIngestResponse = z.infer<typeof runtimeUsageIngestResponseSchema>;
+export type RuntimeUsageIngestResponse = z.infer<typeof usageIngestResponseSchema>;
