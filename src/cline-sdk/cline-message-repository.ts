@@ -2,13 +2,13 @@
 // It combines live in-memory updates with hydration from persisted SDK
 // session artifacts so the rest of the backend can read one repository shape.
 import type { RuntimeTaskImage, RuntimeTaskSessionSummary, RuntimeTaskTurnCheckpoint } from "../core/api-contract";
+import { createDefaultSummary } from "../core/runtime-task-session-summary";
 import type { ClinePersistedTaskSessionSnapshot } from "./cline-session-runtime";
 import {
 	type ClineTaskMessage,
 	type ClineTaskSessionEntry,
 	cloneMessage,
 	cloneSummary,
-	createDefaultSummary,
 	createMessage,
 	createMessageWithMeta,
 	finishToolCallMessage,
@@ -174,12 +174,13 @@ function hydratePersistedSessionMessages(taskId: string, messages: ClineSdkPersi
 
 function createHydrationEntry(taskId: string): ClineTaskSessionEntry {
 	return {
-		summary: createDefaultSummary(taskId),
+		summary: createDefaultSummary({ taskId, agentId: "cline" }),
 		messages: [],
 		activeAssistantMessageId: null,
 		activeReasoningMessageId: null,
 		toolMessageIdByToolCallId: new Map<string, string>(),
 		toolInputByToolCallId: new Map<string, unknown>(),
+		modelId: null,
 	};
 }
 

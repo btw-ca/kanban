@@ -1,20 +1,18 @@
 import { describe, expect, it } from "vitest";
 import { applyClineSessionEvent } from "../../../src/cline-sdk/cline-event-adapter";
-import {
-	type ClineTaskMessage,
-	type ClineTaskSessionEntry,
-	createDefaultSummary,
-} from "../../../src/cline-sdk/cline-session-state";
+import type { ClineTaskMessage, ClineTaskSessionEntry } from "../../../src/cline-sdk/cline-session-state";
 import type { RuntimeTaskSessionSummary } from "../../../src/core/api-contract";
+import { createDefaultSummary } from "../../../src/core/runtime-task-session-summary";
 
 function createEntry(taskId: string): ClineTaskSessionEntry {
 	return {
-		summary: createDefaultSummary(taskId),
+		summary: createDefaultSummary({ taskId, agentId: "cline" }),
 		messages: [],
 		activeAssistantMessageId: null,
 		activeReasoningMessageId: null,
 		toolMessageIdByToolCallId: new Map<string, string>(),
 		toolInputByToolCallId: new Map<string, unknown>(),
+		modelId: null,
 	};
 }
 

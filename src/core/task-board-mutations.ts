@@ -1,12 +1,13 @@
-import type {
-	RuntimeAgentId,
-	RuntimeBoardCard,
-	RuntimeBoardColumnId,
-	RuntimeBoardData,
-	RuntimeBoardDependency,
-	RuntimeTaskAutoReviewMode,
-	RuntimeTaskClineSettings,
-	RuntimeTaskImage,
+import {
+	RUNTIME_USAGE_ID_ALLOWLIST,
+	type RuntimeAgentId,
+	type RuntimeBoardCard,
+	type RuntimeBoardColumnId,
+	type RuntimeBoardData,
+	type RuntimeBoardDependency,
+	type RuntimeTaskAutoReviewMode,
+	type RuntimeTaskClineSettings,
+	type RuntimeTaskImage,
 } from "./api-contract";
 import { createUniqueTaskId } from "./task-id";
 import { resolveTaskTitle } from "./task-title";
@@ -296,6 +297,11 @@ export function addTaskToColumn(
 	}
 	const existingIds = collectExistingTaskIds(board);
 	const explicitTaskId = input.taskId?.trim();
+	if (explicitTaskId && !RUNTIME_USAGE_ID_ALLOWLIST.test(explicitTaskId)) {
+		// Mirrors the per-task usage allowlist; taskIds flow into disk paths
+		// (sidecar, watermarks) and must reject path-traversal segments.
+		throw new Error(`Invalid taskId "${explicitTaskId}".`);
+	}
 	if (explicitTaskId && existingIds.has(explicitTaskId)) {
 		throw new Error(`Task "${explicitTaskId}" already exists.`);
 	}

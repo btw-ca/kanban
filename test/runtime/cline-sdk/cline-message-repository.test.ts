@@ -1,12 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
-
 import { createInMemoryClineMessageRepository } from "../../../src/cline-sdk/cline-message-repository";
 import type { ClinePersistedTaskSessionSnapshot } from "../../../src/cline-sdk/cline-session-runtime";
-import {
-	type ClineTaskSessionEntry,
-	createDefaultSummary,
-	createMessage,
-} from "../../../src/cline-sdk/cline-session-state";
+import { type ClineTaskSessionEntry, createMessage } from "../../../src/cline-sdk/cline-session-state";
+import { createDefaultSummary } from "../../../src/core/runtime-task-session-summary";
 
 function createPersistedSnapshot(
 	messages: NonNullable<ClinePersistedTaskSessionSnapshot>["messages"],
@@ -34,12 +30,13 @@ function createPersistedSnapshot(
 
 function createEntry(taskId: string): ClineTaskSessionEntry {
 	return {
-		summary: createDefaultSummary(taskId),
+		summary: createDefaultSummary({ taskId, agentId: "cline" }),
 		messages: [],
 		activeAssistantMessageId: null,
 		activeReasoningMessageId: null,
 		toolMessageIdByToolCallId: new Map<string, string>(),
 		toolInputByToolCallId: new Map<string, unknown>(),
+		modelId: null,
 	};
 }
 

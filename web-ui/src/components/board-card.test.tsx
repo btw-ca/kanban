@@ -111,6 +111,7 @@ function createSummary(
 		latestHookActivity: null,
 		latestTurnCheckpoint: null,
 		previousTurnCheckpoint: null,
+		usage: null,
 		...overrides,
 	};
 }
@@ -424,6 +425,7 @@ describe("BoardCard", () => {
 						},
 						latestTurnCheckpoint: null,
 						previousTurnCheckpoint: null,
+						usage: null,
 					}}
 				/>,
 			);
@@ -570,6 +572,7 @@ describe("BoardCard", () => {
 						},
 						latestTurnCheckpoint: null,
 						previousTurnCheckpoint: null,
+						usage: null,
 					}}
 				/>,
 			);

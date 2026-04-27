@@ -9,6 +9,7 @@ import type {
 	RuntimeTaskSessionSummary,
 	RuntimeTaskTurnCheckpoint,
 } from "../core/api-contract";
+import { createDefaultSummary } from "../core/runtime-task-session-summary";
 import {
 	type AgentAdapterLaunchInput,
 	type AgentOutputTransitionDetector,
@@ -106,29 +107,14 @@ function now(): number {
 	return Date.now();
 }
 
-function createDefaultSummary(taskId: string): RuntimeTaskSessionSummary {
-	return {
-		taskId,
-		state: "idle",
-		agentId: null,
-		workspacePath: null,
-		pid: null,
-		startedAt: null,
-		updatedAt: now(),
-		lastOutputAt: null,
-		reviewReason: null,
-		exitCode: null,
-		lastHookAt: null,
-		latestHookActivity: null,
-		warningMessage: null,
-		latestTurnCheckpoint: null,
-		previousTurnCheckpoint: null,
-	};
-}
-
 function cloneSummary(summary: RuntimeTaskSessionSummary): RuntimeTaskSessionSummary {
+	// Cumulative-replace contract relies on `usage` references not leaking
+	// across summaries; without this clone, `applyTaskUsage`'s
+	// monotonic-skip "keep previous" logic would mutate already-broadcast
+	// summaries.
 	return {
 		...summary,
+		usage: summary.usage ? { ...summary.usage } : null,
 	};
 }
 
@@ -965,7 +951,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			return existing;
 		}
 		const created: SessionEntry = {
-			summary: createDefaultSummary(taskId),
+			summary: createDefaultSummary({ taskId, agentId: null }),
 			active: null,
 			terminalStateMirror: null,
 			listenerIdCounter: 1,

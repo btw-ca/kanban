@@ -28,6 +28,7 @@ function createSummary(
 		latestHookActivity,
 		latestTurnCheckpoint: null,
 		previousTurnCheckpoint: null,
+		usage: null,
 		...overrides,
 	};
 }

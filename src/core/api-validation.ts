@@ -28,6 +28,7 @@ import {
 	type RuntimeTaskSessionStopRequest,
 	type RuntimeTaskWorkspaceInfoRequest,
 	type RuntimeTerminalWsClientMessage,
+	type RuntimeUsageIngestRequest,
 	type RuntimeWorkspaceChangesRequest,
 	type RuntimeWorkspaceFileSearchRequest,
 	type RuntimeWorkspaceStateSaveRequest,
@@ -65,6 +66,7 @@ import {
 	runtimeWorkspaceStateSaveRequestSchema,
 	runtimeWorktreeDeleteRequestSchema,
 	runtimeWorktreeEnsureRequestSchema,
+	usageIngestRequestSchema,
 } from "./api-contract";
 
 const trimmedStringSchema = z.string().transform((value) => value.trim());
@@ -586,6 +588,35 @@ export function parseHookIngestRequest(value: unknown): RuntimeHookIngestRequest
 		workspaceId,
 		metadata,
 	};
+}
+
+// Mirrors `parseHookIngestRequest` in shape; the schema's `.refine` enforces
+// the taskId / workspaceId allowlist regex AND rejects reserved `costSource`
+// values ("third-party", "hub-billing") on write. The sibling
+// `runtimeTaskUsageSchema` accepts those reserved values on READ for
+// forward-compat round-tripping — see api-contract.ts for the asymmetry.
+//
+// taskId and workspaceId are trimmed before validation, matching
+// `parseHookIngestRequest`'s behavior — surrounding whitespace from a
+// producer should normalize, not 400.
+export function parseUsageIngestRequest(value: unknown): RuntimeUsageIngestRequest {
+	const candidate = trimUsageIngestStringFields(value);
+	return parseWithSchema(usageIngestRequestSchema, candidate);
+}
+
+function trimUsageIngestStringFields(value: unknown): unknown {
+	if (!value || typeof value !== "object" || Array.isArray(value)) {
+		return value;
+	}
+	const record = value as Record<string, unknown>;
+	const next: Record<string, unknown> = { ...record };
+	if (typeof record.taskId === "string") {
+		next.taskId = record.taskId.trim();
+	}
+	if (typeof record.workspaceId === "string") {
+		next.workspaceId = record.workspaceId.trim();
+	}
+	return next;
 }
 
 export function parseTerminalWsClientMessage(value: unknown): RuntimeTerminalWsClientMessage | null {

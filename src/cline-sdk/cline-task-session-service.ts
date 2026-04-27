@@ -10,6 +10,7 @@ import type {
 	RuntimeTaskTurnCheckpoint,
 } from "../core/api-contract";
 import { isHomeAgentSessionId } from "../core/home-agent-session";
+import { createDefaultSummary } from "../core/runtime-task-session-summary";
 import { resolveHomeAgentAppendSystemPrompt } from "../prompts/append-system-prompt";
 import { captureTaskTurnCheckpoint, deleteTaskTurnCheckpointRef } from "../workspace/turn-checkpoints";
 import {
@@ -34,7 +35,6 @@ import {
 	clearActiveTurnState,
 	cloneSummary,
 	createAssistantMessage,
-	createDefaultSummary,
 	createMessage,
 	isCreditLimitError,
 	now,
@@ -356,7 +356,7 @@ export class InMemoryClineTaskSessionService implements ClineTaskSessionService 
 				})
 			: ({
 					summary: {
-						...createDefaultSummary(request.taskId),
+						...createDefaultSummary({ taskId: request.taskId, agentId: "cline" }),
 						state: initialState,
 						mode: resolvedMode,
 						workspacePath: request.cwd,
@@ -369,6 +369,7 @@ export class InMemoryClineTaskSessionService implements ClineTaskSessionService 
 					activeReasoningMessageId: null,
 					toolMessageIdByToolCallId: new Map<string, string>(),
 					toolInputByToolCallId: new Map<string, unknown>(),
+					modelId: null,
 				} satisfies ClineTaskSessionEntry);
 		this.messageRepository.setTaskEntry(request.taskId, entry);
 		this.pendingTurnCancelTaskIds.delete(request.taskId);
@@ -711,7 +712,7 @@ export class InMemoryClineTaskSessionService implements ClineTaskSessionService 
 
 		const clearedEntry: ClineTaskSessionEntry = {
 			summary: {
-				...createDefaultSummary(taskId),
+				...createDefaultSummary({ taskId, agentId: "cline" }),
 				mode: existingEntry.summary.mode,
 				workspacePath: existingEntry.summary.workspacePath,
 			},
@@ -720,6 +721,7 @@ export class InMemoryClineTaskSessionService implements ClineTaskSessionService 
 			activeReasoningMessageId: null,
 			toolMessageIdByToolCallId: new Map<string, string>(),
 			toolInputByToolCallId: new Map<string, unknown>(),
+			modelId: null,
 		};
 		this.messageRepository.setTaskEntry(taskId, clearedEntry);
 		this.emitSummary(clearedEntry.summary);

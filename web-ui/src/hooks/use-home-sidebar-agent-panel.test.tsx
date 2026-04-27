@@ -19,6 +19,7 @@ function createSummary(state: RuntimeTaskSessionSummary["state"], updatedAt: num
 		latestHookActivity: null,
 		latestTurnCheckpoint: null,
 		previousTurnCheckpoint: null,
+		usage: null,
 	};
 }
 

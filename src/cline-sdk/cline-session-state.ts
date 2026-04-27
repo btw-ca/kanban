@@ -46,6 +46,10 @@ export interface ClineTaskSessionEntry {
 	activeReasoningMessageId: string | null;
 	toolMessageIdByToolCallId: Map<string, string>;
 	toolInputByToolCallId: Map<string, unknown>;
+	// Resolved model id from the most recent Cline session start; threaded
+	// into `summary.usage.modelId` so resumed/rebound sessions don't emit
+	// `costSource: "unknown"` after restart.
+	modelId: string | null;
 }
 
 export interface ClineTaskMessage {
@@ -75,6 +79,11 @@ export function cloneSummary(summary: RuntimeTaskSessionSummary): RuntimeTaskSes
 		latestHookActivity: summary.latestHookActivity ? { ...summary.latestHookActivity } : null,
 		latestTurnCheckpoint: summary.latestTurnCheckpoint ? { ...summary.latestTurnCheckpoint } : null,
 		previousTurnCheckpoint: summary.previousTurnCheckpoint ? { ...summary.previousTurnCheckpoint } : null,
+		// Cumulative-replace contract relies on `usage` references not
+		// leaking across summaries — without this clone, the monotonic-skip
+		// "keep previous" logic in `applyTaskUsage` would mutate
+		// already-broadcast summaries.
+		usage: summary.usage ? { ...summary.usage } : null,
 	};
 }
 
@@ -83,27 +92,6 @@ export function cloneMessage(message: ClineTaskMessage): ClineTaskMessage {
 		...message,
 		images: message.images ? message.images.map((image) => ({ ...image })) : message.images,
 		meta: message.meta ? { ...message.meta } : message.meta,
-	};
-}
-
-export function createDefaultSummary(taskId: string): RuntimeTaskSessionSummary {
-	return {
-		taskId,
-		state: "idle",
-		mode: null,
-		agentId: "cline",
-		workspacePath: null,
-		pid: null,
-		startedAt: null,
-		updatedAt: now(),
-		lastOutputAt: null,
-		reviewReason: null,
-		exitCode: null,
-		lastHookAt: null,
-		latestHookActivity: null,
-		warningMessage: null,
-		latestTurnCheckpoint: null,
-		previousTurnCheckpoint: null,
 	};
 }
 

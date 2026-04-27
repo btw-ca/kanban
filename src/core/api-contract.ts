@@ -271,6 +271,28 @@ export const runtimeTaskTurnCheckpointSchema = z.object({
 });
 export type RuntimeTaskTurnCheckpoint = z.infer<typeof runtimeTaskTurnCheckpointSchema>;
 
+// Per-task usage shape mirrors the SDK's `SessionAccumulatedUsage`
+// (`@clinebot/core` runtime-host) — except `totalCost` which is deliberately
+// nullable here because Codex/Claude paths may have no catalog pricing, and
+// "unknown" must remain distinct from "$0.00". `.catch` defaults at every
+// level keep a single malformed write from bricking workspace hydration.
+//
+// `costSource` predeclares two reserved values ("third-party", "hub-billing")
+// so adding them later doesn't require a schema migration. The route-input
+// refinement (in `api-validation.ts`) rejects them on WRITE; this schema
+// accepts them on READ for forward-compat round-tripping.
+export const runtimeTaskUsageSchema = z.object({
+	inputTokens: z.number().int().nonnegative().default(0).catch(0),
+	outputTokens: z.number().int().nonnegative().default(0).catch(0),
+	cacheReadTokens: z.number().int().nonnegative().default(0).catch(0),
+	cacheWriteTokens: z.number().int().nonnegative().default(0).catch(0),
+	totalCost: z.number().nonnegative().nullable().catch(null),
+	costSource: z.enum(["agent", "catalog", "third-party", "hub-billing", "unknown"]).catch("unknown"),
+	modelId: z.string().nullable().catch(null),
+	lastUpdatedAt: z.number().nullable().catch(null),
+});
+export type RuntimeTaskUsage = z.infer<typeof runtimeTaskUsageSchema>;
+
 export const runtimeTaskSessionSummarySchema = z.object({
 	taskId: z.string(),
 	state: runtimeTaskSessionStateSchema,
@@ -288,6 +310,7 @@ export const runtimeTaskSessionSummarySchema = z.object({
 	warningMessage: z.string().nullable().optional(),
 	latestTurnCheckpoint: runtimeTaskTurnCheckpointSchema.nullable().optional(),
 	previousTurnCheckpoint: runtimeTaskTurnCheckpointSchema.nullable().optional(),
+	usage: runtimeTaskUsageSchema.nullable().default(null).catch(null),
 });
 export type RuntimeTaskSessionSummary = z.infer<typeof runtimeTaskSessionSummarySchema>;
 
@@ -1243,3 +1266,51 @@ export const runtimeHookIngestResponseSchema = z.object({
 	error: z.string().optional(),
 });
 export type RuntimeHookIngestResponse = z.infer<typeof runtimeHookIngestResponseSchema>;
+
+// Shared allowlist regex applied to taskId / workspaceId at every disk-path
+// construction site AND at the `usageIngestRequestSchema` boundary. Mirrors
+// the existing taskId generators in `src/core/task-id.ts`.
+//
+// NOTE on home-agent ids: synthetic home-agent session ids
+// (`__home_agent__:<workspaceId>:<agentId>` from `home-agent-session.ts`)
+// contain colons and DO NOT match this regex. Home-agent cost ingestion is
+// out of scope for v1 — Cline home-agents emit usage in-process (don't pass
+// through this schema), and Codex/Claude home-agent ingestion will need to
+// be addressed by the wiring task (either by sanitizing the synthetic id
+// before ingest or by widening this allowlist).
+export const RUNTIME_USAGE_ID_ALLOWLIST = /^[A-Za-z0-9_-]+$/;
+
+// Route-input shape for the Cline/Codex/Claude usage ingest path. The schema
+// REJECTS reserved `costSource` values ("third-party", "hub-billing") on
+// write — those values are accepted on READ in `runtimeTaskUsageSchema` for
+// forward-compat round-tripping but a buggy emit-site must not be able to
+// silently miscode here. taskId / workspaceId are constrained to the same
+// allowlist applied elsewhere on disk-path construction.
+export const usageIngestRequestSchema = z
+	.object({
+		taskId: z.string().refine((value) => RUNTIME_USAGE_ID_ALLOWLIST.test(value), {
+			message: "taskId must match /^[A-Za-z0-9_-]+$/",
+		}),
+		workspaceId: z.string().refine((value) => RUNTIME_USAGE_ID_ALLOWLIST.test(value), {
+			message: "workspaceId must match /^[A-Za-z0-9_-]+$/",
+		}),
+		source: z.enum(["claude", "codex"]),
+		modelId: z.string().nullable(),
+		inputTokens: z.number().int().nonnegative(),
+		outputTokens: z.number().int().nonnegative(),
+		cacheReadTokens: z.number().int().nonnegative().optional(),
+		cacheWriteTokens: z.number().int().nonnegative().optional(),
+		totalCost: z.number().nonnegative().nullable().optional(),
+		costSource: z.enum(["agent", "catalog", "third-party", "hub-billing", "unknown"]).optional(),
+	})
+	.refine(({ costSource }) => costSource !== "third-party" && costSource !== "hub-billing", {
+		message: "reserved costSource — v1 must not emit",
+		path: ["costSource"],
+	});
+export type RuntimeUsageIngestRequest = z.infer<typeof usageIngestRequestSchema>;
+
+export const runtimeUsageIngestResponseSchema = z.object({
+	ok: z.boolean(),
+	error: z.string().optional(),
+});
+export type RuntimeUsageIngestResponse = z.infer<typeof runtimeUsageIngestResponseSchema>;

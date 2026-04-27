@@ -15,6 +15,7 @@ import {
 	loadRulesForSystemPromptFromWatcher,
 	resolveClineDataDir,
 	resolveRuntimeSlashCommandFromWatcher,
+	type SessionAccumulatedUsage,
 	type SessionHistoryRecord,
 	type SessionHost,
 	type ToolApprovalRequest,
@@ -29,6 +30,7 @@ export { TelemetryLoggerSink, TelemetryService } from "@clinebot/core";
 
 export type ClineSdkSessionHost = SessionHost;
 export type ClineSdkBasicLogger = BasicLogger;
+export type ClineSdkSessionAccumulatedUsage = SessionAccumulatedUsage;
 export interface ClineSdkContentStartTextEvent {
 	type: "content_start";
 	contentType: "text";

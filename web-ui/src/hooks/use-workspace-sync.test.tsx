@@ -85,6 +85,7 @@ function createSessionSummary(
 			: null,
 		latestTurnCheckpoint: null,
 		previousTurnCheckpoint: null,
+		usage: null,
 	};
 }
 
