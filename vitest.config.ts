@@ -9,10 +9,6 @@ export default defineConfig({
 				find: /^@clinebot\/agents$/,
 				replacement: "@clinebot/agents/node",
 			},
-			{
-				find: /^@clinebot\/llms$/,
-				replacement: "@clinebot/llms/node",
-			},
 		],
 	},
 	test: {
