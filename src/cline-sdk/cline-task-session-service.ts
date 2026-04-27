@@ -17,7 +17,7 @@ import {
 	compactPersistedMessagesForContextOverflow,
 	isContextOverflowError,
 } from "./cline-context-overflow-compaction";
-import { applyClineSessionEvent } from "./cline-event-adapter";
+import { type ClineSessionEventAdapter, createClineSessionEventAdapter } from "./cline-event-adapter";
 import {
 	type ClineMessageRepository,
 	createInMemoryClineMessageRepository,
@@ -166,6 +166,7 @@ export class InMemoryClineTaskSessionService implements ClineTaskSessionService 
 	private readonly messageRepository: ClineMessageRepository;
 	private readonly watcherRegistry: ClineWatcherRegistry;
 	private readonly runtimeSetupLeaseByWorkspacePath = new Map<string, Promise<ClineRuntimeSetupLease>>();
+	private readonly eventAdapter: ClineSessionEventAdapter = createClineSessionEventAdapter();
 
 	constructor(options: CreateInMemoryClineTaskSessionServiceOptions = {}) {
 		const createSessionRuntime = options.createSessionRuntime ?? createInMemoryClineSessionRuntime;
@@ -346,14 +347,19 @@ export class InMemoryClineTaskSessionService implements ClineTaskSessionService 
 			: null;
 
 		const entry = persistedResumeSnapshot
-			? createTaskEntryFromPersistedSession(request.taskId, persistedResumeSnapshot.messages, {
-					state: initialState,
-					mode: resolvedMode,
-					workspacePath: request.cwd,
-					startedAt: now(),
-					lastOutputAt: now(),
-					reviewReason: initialReviewReason,
-				})
+			? createTaskEntryFromPersistedSession(
+					request.taskId,
+					persistedResumeSnapshot.messages,
+					{
+						state: initialState,
+						mode: resolvedMode,
+						workspacePath: request.cwd,
+						startedAt: now(),
+						lastOutputAt: now(),
+						reviewReason: initialReviewReason,
+					},
+					{ modelId },
+				)
 			: ({
 					summary: {
 						...createDefaultSummary({ taskId: request.taskId, agentId: "cline" }),
@@ -369,9 +375,13 @@ export class InMemoryClineTaskSessionService implements ClineTaskSessionService 
 					activeReasoningMessageId: null,
 					toolMessageIdByToolCallId: new Map<string, string>(),
 					toolInputByToolCallId: new Map<string, unknown>(),
-					modelId: null,
+					modelId,
 				} satisfies ClineTaskSessionEntry);
 		this.messageRepository.setTaskEntry(request.taskId, entry);
+		// Clear at every message-repository setTaskEntry site: stale per-task cumulator
+		// totals from a prior session for the same taskId would otherwise leak into the
+		// fresh session's first `usage`-event accumulation and over-report the badge.
+		this.eventAdapter.clearTaskUsage(request.taskId);
 		this.pendingTurnCancelTaskIds.delete(request.taskId);
 
 		if (!request.resumeFromTrash && (normalizedPrompt.length > 0 || hasRequestImages)) {
@@ -707,6 +717,7 @@ export class InMemoryClineTaskSessionService implements ClineTaskSessionService 
 		await this.sessionRuntime.clearTaskSessions(taskId).catch(() => undefined);
 		this.messageRepository.clearHydratedTaskMessages(taskId);
 		if (!existingEntry) {
+			this.eventAdapter.clearTaskUsage(taskId);
 			return null;
 		}
 
@@ -724,6 +735,7 @@ export class InMemoryClineTaskSessionService implements ClineTaskSessionService 
 			modelId: null,
 		};
 		this.messageRepository.setTaskEntry(taskId, clearedEntry);
+		this.eventAdapter.clearTaskUsage(taskId);
 		this.emitSummary(clearedEntry.summary);
 		return cloneSummary(clearedEntry.summary);
 	}
@@ -744,20 +756,34 @@ export class InMemoryClineTaskSessionService implements ClineTaskSessionService 
 			typeof snapshot.record.workspaceRoot === "string" ? snapshot.record.workspaceRoot.trim() : "";
 		const reboundState = existingEntry?.summary.state === "failed" ? "failed" : "awaiting_review";
 		const reboundReviewReason = existingEntry?.summary.state === "failed" ? "error" : "attention";
-		const entry = createTaskEntryFromPersistedSession(taskId, snapshot.messages, {
-			agentId: "cline",
-			state: reboundState,
-			mode: existingEntry?.summary.mode ?? null,
-			reviewReason: reboundReviewReason,
-			workspacePath: persistedCwd || persistedWorkspaceRoot || null,
-			startedAt: Number.isFinite(startedAt) ? startedAt : null,
-			lastOutputAt: Number.isFinite(updatedAt) ? updatedAt : null,
-			warningMessage: existingEntry?.summary.warningMessage ?? null,
-			latestHookActivity: existingEntry?.summary.latestHookActivity ?? null,
-			latestTurnCheckpoint: existingEntry?.summary.latestTurnCheckpoint ?? null,
-			previousTurnCheckpoint: existingEntry?.summary.previousTurnCheckpoint ?? null,
-		});
+		const persistedModel =
+			typeof snapshot.record.model === "string" && snapshot.record.model.trim().length > 0
+				? snapshot.record.model.trim()
+				: null;
+		const reboundModelId = existingEntry?.summary.usage?.modelId ?? persistedModel;
+		const entry = createTaskEntryFromPersistedSession(
+			taskId,
+			snapshot.messages,
+			{
+				agentId: "cline",
+				state: reboundState,
+				mode: existingEntry?.summary.mode ?? null,
+				reviewReason: reboundReviewReason,
+				workspacePath: persistedCwd || persistedWorkspaceRoot || null,
+				startedAt: Number.isFinite(startedAt) ? startedAt : null,
+				lastOutputAt: Number.isFinite(updatedAt) ? updatedAt : null,
+				warningMessage: existingEntry?.summary.warningMessage ?? null,
+				latestHookActivity: existingEntry?.summary.latestHookActivity ?? null,
+				latestTurnCheckpoint: existingEntry?.summary.latestTurnCheckpoint ?? null,
+				previousTurnCheckpoint: existingEntry?.summary.previousTurnCheckpoint ?? null,
+			},
+			{ modelId: reboundModelId },
+		);
 		this.messageRepository.setTaskEntry(taskId, entry);
+		// Same lifecycle invariant as startTaskSession / clearTaskSession: drop any
+		// stale per-task cumulator entry so the rebound session starts from zero
+		// and cumulates only its own subsequent `usage` events.
+		this.eventAdapter.clearTaskUsage(taskId);
 		return cloneSummary(entry.summary);
 	}
 
@@ -873,7 +899,7 @@ export class InMemoryClineTaskSessionService implements ClineTaskSessionService 
 		}
 		const previousSummary = cloneSummary(entry.summary);
 		let latestSummary: RuntimeTaskSessionSummary | null = null;
-		applyClineSessionEvent({
+		this.eventAdapter.applyEvent({
 			event,
 			taskId,
 			entry,

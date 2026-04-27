@@ -4,11 +4,13 @@
 // SDK package layout.
 
 import {
+	accumulateUsageTotals,
 	type BasicLogger,
 	buildWorkspaceMetadata,
 	ClineCore,
 	type ClineCoreStartInput,
 	type CoreSessionEvent,
+	createInitialAccumulatedUsage,
 	createUserInstructionConfigWatcher,
 	getClineDefaultSystemPrompt,
 	listAvailableRuntimeCommandsFromWatcher,
@@ -27,6 +29,14 @@ import { CLINE_BUILTIN_SLASH_COMMANDS } from "./cline-slash-commands";
 import { getCliTelemetryService } from "./cline-telemetry-service";
 
 export { TelemetryLoggerSink, TelemetryService } from "@clinebot/core";
+
+// Re-export the SDK's session-usage accumulator helpers and shape so the rest
+// of Kanban can stay decoupled from `@clinebot/core` package layout.
+export {
+	accumulateUsageTotals as accumulateClineSdkUsageTotals,
+	createInitialAccumulatedUsage as createInitialClineSdkAccumulatedUsage,
+};
+export type { SessionAccumulatedUsage as ClineSdkAccumulatedUsage };
 
 export type ClineSdkSessionHost = SessionHost;
 export type ClineSdkBasicLogger = BasicLogger;

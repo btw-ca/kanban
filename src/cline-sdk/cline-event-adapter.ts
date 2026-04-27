@@ -2,6 +2,7 @@
 // Keep protocol-specific parsing here so the runtime and repository can stay
 // focused on lifecycle, storage, and task-facing orchestration.
 import type { RuntimeTaskSessionSummary } from "../core/api-contract";
+import { buildRuntimeTaskUsageFromAccumulator } from "../core/runtime-task-session-summary";
 import {
 	appendAssistantChunk,
 	appendReasoningChunk,
@@ -23,7 +24,13 @@ import {
 	updateSummary,
 } from "./cline-session-state";
 import { formatClineToolCallLabel, getClineToolCallDisplay } from "./cline-tool-call-display";
-import type { ClineSdkAgentEvent, ClineSdkSessionEvent } from "./sdk-runtime-boundary";
+import {
+	accumulateClineSdkUsageTotals,
+	type ClineSdkAccumulatedUsage,
+	type ClineSdkAgentEvent,
+	type ClineSdkSessionEvent,
+	createInitialClineSdkAccumulatedUsage,
+} from "./sdk-runtime-boundary";
 
 function normalizePreviewText(value: string | null | undefined): string | null {
 	if (typeof value !== "string") {
@@ -51,16 +58,86 @@ export interface ApplyClineSessionEventInput {
 	emitMessage: (taskId: string, message: ClineTaskMessage) => void;
 }
 
+export interface ClineSessionEventAdapter {
+	applyEvent(input: ApplyClineSessionEventInput): void;
+	/**
+	 * Drop the per-task cumulator entry for the given taskId. The session
+	 * service calls this at every message-repository `setTaskEntry` site
+	 * (`startTaskSession`, `clearTaskSession`, `rebindPersistedTaskSession`)
+	 * so the cumulator's lifecycle stays in lockstep with the entry's.
+	 *
+	 * Behaviorally equivalent to dispatching a synthetic
+	 * `{ type: "agent_event", payload: { event: { type: "session_cleared" } } }`
+	 * through `applyEvent`; tests rely on the synthetic-event path, while
+	 * production code uses this method directly to avoid synthesizing a
+	 * fake event payload.
+	 */
+	clearTaskUsage(taskId: string): void;
+	/**
+	 * Test/internal helper. Returns the current cumulative totals for `taskId`
+	 * if any have been accumulated; `null` otherwise. Used by tests to assert
+	 * map size and lifecycle invariants without leaking the cumulator's shape.
+	 */
+	peekTaskUsage(taskId: string): ClineSdkAccumulatedUsage | null;
+	/** Test/internal helper. Returns the current cumulator size. */
+	taskUsageSize(): number;
+}
+
+export function createClineSessionEventAdapter(): ClineSessionEventAdapter {
+	/**
+	 * Per-adapter-instance cumulator keyed by taskId. Lifecycle:
+	 *   - populated incrementally by `usage` agent events
+	 *   - dropped by `clearTaskUsage(taskId)`, called from
+	 *     `cline-task-session-service.ts` at every `setTaskEntry` lifecycle
+	 *     point (start, clear, rebind). Equivalent to dispatching a
+	 *     synthetic `session_cleared` agent event through `applyEvent`.
+	 *
+	 * Cache-token field asymmetry on `ClineSdkUsageEvent`: `cacheReadTokens`
+	 * and `cacheWriteTokens` are per-event deltas while sibling `total*`
+	 * fields are running totals. Use `accumulateClineSdkUsageTotals`
+	 * (which handles the asymmetry); never read these fields directly as
+	 * cumulative.
+	 */
+	const perTaskUsage = new Map<string, ClineSdkAccumulatedUsage>();
+
+	return {
+		applyEvent(input) {
+			applyClineSessionEvent(input, perTaskUsage);
+		},
+		clearTaskUsage(taskId) {
+			perTaskUsage.delete(taskId);
+		},
+		peekTaskUsage(taskId) {
+			return perTaskUsage.get(taskId) ?? null;
+		},
+		taskUsageSize() {
+			return perTaskUsage.size;
+		},
+	};
+}
+
 type ClineSdkChunkEvent = Extract<ClineSdkSessionEvent, { type: "chunk" }>;
 type ClineSdkHookEvent = Extract<ClineSdkSessionEvent, { type: "hook" }>;
 type ClineSdkEndedEvent = Extract<ClineSdkSessionEvent, { type: "ended" }>;
 type ClineSdkStatusEvent = Extract<ClineSdkSessionEvent, { type: "status" }>;
 
+/**
+ * Kanban-internal synthetic agent event used by the session service to signal
+ * that the message repository entry for `taskId` has been cleared. The adapter
+ * uses it to drop its own per-task cumulator entry at the same lifecycle point.
+ * Not emitted by `@clinebot/core` itself.
+ */
+interface ClineKanbanSessionClearedEvent {
+	type: "session_cleared";
+}
+
+type ClineExtendedAgentEvent = ClineSdkAgentEvent | ClineKanbanSessionClearedEvent;
+
 function asRecord(value: unknown): Record<string, unknown> | null {
 	return value && typeof value === "object" ? (value as Record<string, unknown>) : null;
 }
 
-function readAgentEvent(event: unknown): ClineSdkAgentEvent | null {
+function readAgentEvent(event: unknown): ClineExtendedAgentEvent | null {
 	const record = asRecord(event);
 	if (!record || record.type !== "agent_event") {
 		return null;
@@ -73,7 +150,7 @@ function readAgentEvent(event: unknown): ClineSdkAgentEvent | null {
 	if (!agentEvent || typeof agentEvent.type !== "string") {
 		return null;
 	}
-	return agentEvent as unknown as ClineSdkAgentEvent;
+	return agentEvent as unknown as ClineExtendedAgentEvent;
 }
 
 function readChunkEvent(event: unknown): ClineSdkChunkEvent | null {
@@ -171,13 +248,52 @@ export function extractClineSessionId(event: unknown): string | null {
 }
 
 // Translate raw SDK events into Kanban summary and chat mutations so the session service can stay focused on host ownership.
-export function applyClineSessionEvent(input: ApplyClineSessionEventInput): void {
+//
+// `perTaskUsage` is owned by the adapter factory (`createClineSessionEventAdapter`). The free
+// function is exported for tests that want to drive a single event against a caller-supplied map;
+// production callers MUST use the factory so per-task cumulator state survives across events.
+// The map parameter is required (no default) to make a forgotten map a compile error rather than
+// a silent "fresh map per call" regression that would lose all cumulation.
+export function applyClineSessionEvent(
+	input: ApplyClineSessionEventInput,
+	perTaskUsage: Map<string, ClineSdkAccumulatedUsage>,
+): void {
 	const { entry, event, taskId } = input;
 	const agentEvent = readAgentEvent(event);
 	const chunkEvent = readChunkEvent(event);
 	const hookEvent = readHookEvent(event);
 	const endedEvent = readEndedEvent(event);
 	const statusEvent = readStatusEvent(event);
+
+	if (agentEvent?.type === "session_cleared") {
+		perTaskUsage.delete(taskId);
+		return;
+	}
+
+	if (agentEvent?.type === "usage") {
+		const baseline = perTaskUsage.get(taskId) ?? createInitialClineSdkAccumulatedUsage();
+		const next = accumulateClineSdkUsageTotals(baseline, {
+			inputTokens: agentEvent.inputTokens,
+			outputTokens: agentEvent.outputTokens,
+			cacheReadTokens: agentEvent.cacheReadTokens,
+			cacheWriteTokens: agentEvent.cacheWriteTokens,
+			totalCost: agentEvent.cost,
+		});
+		perTaskUsage.set(taskId, next);
+		// Cumulative-replace contract: callers pass cumulative absolute totals.
+		// Build via buildRuntimeTaskUsageFromAccumulator → field-replace via the spread inside
+		// updateSummary (usage is a top-level summary field, so the spread replaces it wholesale).
+		// Never field-by-field merge into existing summary.usage.
+		// SEE: src/core/runtime-task-session-summary.ts
+		emitSummary(input, {
+			usage: buildRuntimeTaskUsageFromAccumulator(
+				next,
+				input.entry.modelId,
+				next.totalCost > 0 ? "agent" : "unknown",
+			),
+		});
+		return;
+	}
 
 	if (agentEvent?.type === "error") {
 		const errorMessage = "error" in agentEvent ? extractAgentErrorMessage(agentEvent.error) : null;
@@ -317,6 +433,36 @@ export function applyClineSessionEvent(input: ApplyClineSessionEventInput): void
 		} else {
 			summaryPatch.state = "awaiting_review";
 			summaryPatch.reviewReason = "hook";
+		}
+
+		// `done.usage` fallback for first-turn aborts. Cline emits `done` with
+		// last-known usage even on abort. When the cumulator is non-empty the
+		// `usage` agent event already populated it, so we skip to avoid
+		// double-counting in the multi-turn-abort case.
+		//
+		// Do NOT assign `summaryPatch.usage = null` in the skip branch "for
+		// clarity". The omission is load-bearing: `updateSummary`'s spread
+		// preserves `entry.summary.usage` from the prior `usage`-event
+		// emission. Assigning null here would silently overwrite that.
+		const doneUsage = agentEvent.usage;
+		if (doneUsage && !perTaskUsage.has(taskId)) {
+			const fallbackTotals = accumulateClineSdkUsageTotals(createInitialClineSdkAccumulatedUsage(), {
+				inputTokens: doneUsage.inputTokens,
+				outputTokens: doneUsage.outputTokens,
+				cacheReadTokens: doneUsage.cacheReadTokens,
+				cacheWriteTokens: doneUsage.cacheWriteTokens,
+				totalCost: doneUsage.cost,
+			});
+			perTaskUsage.set(taskId, fallbackTotals);
+			// Cumulative-replace contract: callers pass cumulative absolute totals.
+			// Build via buildRuntimeTaskUsageFromAccumulator → field-replace via the spread inside
+			// updateSummary (usage is a top-level summary field, so the spread replaces it wholesale).
+			// Never field-by-field merge into existing summary.usage.
+			summaryPatch.usage = buildRuntimeTaskUsageFromAccumulator(
+				fallbackTotals,
+				input.entry.modelId,
+				fallbackTotals.totalCost > 0 ? "agent" : "unknown",
+			);
 		}
 
 		clearActiveTurnState(entry);

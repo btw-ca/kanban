@@ -150,6 +150,7 @@ export function createTaskEntryFromPersistedSession(
 	taskId: string,
 	messages: ClineSdkPersistedMessage[],
 	summaryPatch: Partial<RuntimeTaskSessionSummary> = {},
+	options: { modelId?: string | null } = {},
 ): ClineTaskSessionEntry {
 	const entry = createHydrationEntry(taskId);
 	for (const message of messages) {
@@ -161,6 +162,9 @@ export function createTaskEntryFromPersistedSession(
 		taskId,
 		updatedAt: Date.now(),
 	};
+	if (options.modelId !== undefined) {
+		entry.modelId = options.modelId;
+	}
 	return entry;
 }
 
