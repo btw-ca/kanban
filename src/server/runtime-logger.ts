@@ -345,16 +345,15 @@ export const runtimeLogger = new RuntimeLogger();
  * `.default(…)`/strip behavior does NOT trigger `.catch`, so this avoids the
  * false-positive class that a `safeParse + compare` strategy would produce).
  *
- * Usage in a schema:
- * ```ts
- * totalCost: z.number().nonnegative().nullable().catch(
- *   trackedCatch("usage.schema-corruption", "totalCost", null),
- * )
- * ```
- *
- * The `ctx` shape (`{ error, input }`) matches Zod v3's `.catch` callback
- * signature; importing `z.ZodError` here would create a hard dep on `zod`
- * for a one-line type, so the parameter is structurally typed instead.
+ * **DORMANT — needs Zod 4 ctx shape.** This helper's parameter type
+ * (`{ error: { message: string }; input: unknown }`) was speced for Zod v3.
+ * The project upgraded to Zod v4 (`zod: ^4.3.6`), where the `.catch`
+ * callback receives `{ input: unknown; issues: $ZodIssue[] }` — no
+ * `error` field. Wiring this helper to a real `.catch(...)` site emits
+ * a TS error. Update the parameter type and `.message` access to walk
+ * `ctx.issues` before re-enabling. See `src/core/api-contract.ts:274-281`
+ * for the planned wire-up site (currently using plain `.catch(value)`
+ * defaults until this helper is fixed).
  */
 export function trackedCatch<T>(
 	category: UsageWarnCategory,

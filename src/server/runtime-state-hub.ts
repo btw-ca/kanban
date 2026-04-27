@@ -20,11 +20,47 @@ import type {
 	RuntimeStateStreamWorkspaceStateMessage,
 	RuntimeTaskSessionSummary,
 } from "../core/api-contract";
+import { lockedFileSystem } from "../fs/locked-file-system";
+import { getWorkspaceUsageLockRequest, readWorkspaceUsage, writeWorkspaceUsage } from "../state/workspace-usage";
 import type { TerminalSessionManager } from "../terminal/session-manager";
+import { runtimeLogger } from "./runtime-logger";
 import { createWorkspaceMetadataMonitor } from "./workspace-metadata-monitor";
 import type { ResolvedWorkspaceStreamTarget, WorkspaceRegistry } from "./workspace-registry";
 
 const TASK_SESSION_STREAM_BATCH_MS = 150;
+const USAGE_PERSISTENCE_DEBOUNCE_MS = 500;
+
+/**
+ * Terminal session states that should bypass the 500ms debounce and flush
+ * the sidecar write immediately. Aligns with the badge's user-facing
+ * "session ended" semantics.
+ */
+const USAGE_TERMINAL_STATES = new Set<RuntimeTaskSessionSummary["state"]>(["awaiting_review", "interrupted", "failed"]);
+
+/**
+ * Per-key debounce uses `${workspaceId}:${taskId}`. Both segments come
+ * from the workspace allowlist regex (`/^[A-Za-z0-9_-]+$/`) which excludes
+ * `:`, so the join is unambiguous. {@link parseUsageKey} is the inverse
+ * — co-located so the contract is greppable from both directions.
+ */
+function makeUsageKey(workspaceId: string, taskId: string): string {
+	return `${workspaceId}:${taskId}`;
+}
+
+/**
+ * Inverse of `makeUsageKey`. For ill-formed input (no colon — only reachable
+ * if the key was constructed outside `makeUsageKey`), returns
+ * `taskId: ""` rather than throwing. No current caller depends on the
+ * malformed-input branch, but the shutdown drain path is the consumer and
+ * graceful-degrade is preferred over a throw inside `close()`.
+ */
+function parseUsageKey(key: string): { workspaceId: string; taskId: string } {
+	const colonIndex = key.indexOf(":");
+	return {
+		workspaceId: colonIndex >= 0 ? key.slice(0, colonIndex) : key,
+		taskId: colonIndex >= 0 ? key.slice(colonIndex + 1) : "",
+	};
+}
 
 export interface DisposeRuntimeStateWorkspaceOptions {
 	disconnectClients?: boolean;
@@ -39,7 +75,7 @@ export interface CreateRuntimeStateHubDependencies {
 }
 
 export interface RuntimeStateHub {
-	trackTerminalManager: (workspaceId: string, manager: TerminalSessionManager) => void;
+	trackTerminalManager: (workspaceId: string, workspacePath: string, manager: TerminalSessionManager) => void;
 	trackClineTaskSessionService: (workspaceId: string, workspacePath: string, service: ClineTaskSessionService) => void;
 	broadcastTaskChatMessage: (workspaceId: string, taskId: string, message: ClineTaskMessage) => void;
 	broadcastTaskChatCleared: (workspaceId: string, taskId: string) => void;
@@ -70,6 +106,16 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 	const runtimeStateClientsByWorkspaceId = new Map<string, Set<WebSocket>>();
 	const runtimeStateClients = new Set<WebSocket>();
 	const runtimeStateWorkspaceIdByClient = new Map<WebSocket, string>();
+
+	// Per-key debounce + always-latest-wins payload Map. Even if cancellation
+	// is missed in some race, the timer reads the latest payload from the Map
+	// so worst case is a redundant write of the same data — never stale.
+	const usageDebounceTimersByKey = new Map<string, NodeJS.Timeout>();
+	const pendingUsagePayloadByKey = new Map<string, RuntimeTaskSessionSummary>();
+	// Every fired write registers its Promise here. `close()` awaits
+	// `Promise.allSettled(...)` so SIGTERM holds the process alive long
+	// enough to flush. Cleared after drain.
+	const pendingUsageWritesByKey = new Map<string, Promise<void>>();
 	let clineSessionContextVersion = 0;
 	const runtimeStateWebSocketServer = new WebSocketServer({ noServer: true });
 	const workspaceMetadataMonitor = createWorkspaceMetadataMonitor({
@@ -164,6 +210,139 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 			}
 		}
 		void broadcastRuntimeProjectsUpdated(workspaceId);
+	};
+
+	/**
+	 * Atomic read-merge-write of `task-usage.json` under the workspace's
+	 * sidecar lock. Returns once the rename has completed; the rename is the
+	 * point at which the on-disk record reflects the newest payload, so the
+	 * graceful-shutdown drain pinning rename completion (not just call
+	 * ordering) is the correct guarantee.
+	 *
+	 * `workspaceId` is the only path-relevant input (sidecar path resolves
+	 * through `getWorkspaceUsagePath(workspaceId)`); the listener-level
+	 * `workspacePath` is intentionally NOT threaded in — keep the inner
+	 * helpers minimal so future readers can tell at a glance which inputs
+	 * are load-bearing.
+	 */
+	const flushWorkspaceUsage = async (workspaceId: string, summary: RuntimeTaskSessionSummary): Promise<void> => {
+		if (!summary.usage) {
+			return;
+		}
+		const usage = summary.usage;
+		const taskId = summary.taskId;
+		await lockedFileSystem.withLock(getWorkspaceUsageLockRequest(workspaceId), async () => {
+			const record = await readWorkspaceUsage(workspaceId);
+			record[taskId] = usage;
+			await writeWorkspaceUsage(workspaceId, record);
+		});
+	};
+
+	/**
+	 * IMPORTANT: the `pendingUsageWritesByKey.set(...)` registration MUST
+	 * stay synchronous-before-any-await so `close()` can snapshot the map
+	 * reliably right after this function returns. If a future refactor
+	 * introduces an `await` before the `.set(...)`, the drain will silently
+	 * miss writes started during the same tick. The current shape — fire
+	 * the async chain, then synchronously register the resulting promise —
+	 * is the contract.
+	 */
+	const performUsageWrite = (key: string, workspaceId: string, summary: RuntimeTaskSessionSummary): Promise<void> => {
+		const writePromise = flushWorkspaceUsage(workspaceId, summary);
+		// Active-write-path catch: emit the warn at the time of failure so
+		// long-lived processes get a stderr line, not just on close. Re-throw
+		// so the same rejection bubbles to the drain (`close()` awaits the
+		// `pendingUsageWritesByKey` set via `Promise.allSettled`).
+		const errorHandled = writePromise.catch((error: unknown) => {
+			runtimeLogger.warnOnce("usage.persistence-failed", {
+				workspaceId,
+				taskId: summary.taskId,
+				stage: "active",
+				error: error instanceof Error ? error.message : String(error),
+			});
+			throw error;
+		});
+		// Register the rename-completion promise so `close()` awaits the
+		// rename — not just the call. Subsequent writes for the same key
+		// replace the entry (latest-wins by registration time); the
+		// finally-cleanup checks identity so it doesn't delete a successor's
+		// promise. Eviction here is safe because `flushWorkspaceUsage`
+		// serializes through `lockedFileSystem.withLock(getWorkspaceUsageLockRequest(...))`
+		// — the successor cannot start its lock-protected operation until the
+		// predecessor releases the lock, so awaiting only the successor
+		// transitively awaits the predecessor.
+		// `tracked` is declared with `let` so the `.finally` callback can
+		// close over the binding and compare identity; this is the only
+		// shape that lets us tell "still mine" from "successor wrote here".
+		let tracked: Promise<void>;
+		tracked = errorHandled.finally(() => {
+			if (pendingUsageWritesByKey.get(key) === tracked) {
+				pendingUsageWritesByKey.delete(key);
+			}
+		});
+		pendingUsageWritesByKey.set(key, tracked);
+		// Suppress unhandled-rejection for normal runtime: the active-path
+		// catch already warned. `Promise.allSettled` in `close()` adds its
+		// own consumer and still sees the rejection independently.
+		tracked.catch(() => {
+			// Already logged at the active-write path; drain sees rejection too.
+		});
+		return tracked;
+	};
+
+	/**
+	 * Queue a debounced sidecar persistence write triggered by a summary
+	 * emit. Behaviour:
+	 *   - `summary.usage` falsy → no-op.
+	 *   - Terminal state (`awaiting_review` / `interrupted` / `failed`) → cancel
+	 *     any pending timer and flush synchronously; the returned Promise is
+	 *     registered for the graceful-shutdown drain.
+	 *   - Otherwise → 500ms debounce per `${workspaceId}:${taskId}`. Latest
+	 *     payload wins via `pendingUsagePayloadByKey`; even if cancellation is
+	 *     missed in some race, the timer reads the latest payload from the
+	 *     Map so the worst case is a redundant write of the same data.
+	 *
+	 * `workspacePath` is the public boundary the plan pins for `trackTerminalManager` /
+	 * `trackClineTaskSessionService`; it's accepted here for that boundary but
+	 * NOT propagated into the inner write helpers (which only need
+	 * `workspaceId` for path resolution). Future broadcast paths that want
+	 * the path can read it from the listener closure where the queue call
+	 * was made.
+	 */
+	const queueWorkspaceUsagePersistence = (
+		workspaceId: string,
+		_workspacePath: string,
+		summary: RuntimeTaskSessionSummary,
+	): void => {
+		if (!summary.usage) {
+			return;
+		}
+		const key = makeUsageKey(workspaceId, summary.taskId);
+		pendingUsagePayloadByKey.set(key, summary);
+		if (USAGE_TERMINAL_STATES.has(summary.state)) {
+			const existing = usageDebounceTimersByKey.get(key);
+			if (existing) {
+				clearTimeout(existing);
+				usageDebounceTimersByKey.delete(key);
+			}
+			pendingUsagePayloadByKey.delete(key);
+			void performUsageWrite(key, workspaceId, summary);
+			return;
+		}
+		if (usageDebounceTimersByKey.has(key)) {
+			return;
+		}
+		const timer = setTimeout(() => {
+			usageDebounceTimersByKey.delete(key);
+			const latest = pendingUsagePayloadByKey.get(key);
+			if (!latest) {
+				return;
+			}
+			pendingUsagePayloadByKey.delete(key);
+			void performUsageWrite(key, workspaceId, latest);
+		}, USAGE_PERSISTENCE_DEBOUNCE_MS);
+		timer.unref();
+		usageDebounceTimersByKey.set(key, timer);
 	};
 
 	const queueTaskSessionSummaryBroadcast = (workspaceId: string, summary: RuntimeTaskSessionSummary) => {
@@ -493,12 +672,13 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 	});
 
 	return {
-		trackTerminalManager: (workspaceId: string, manager: TerminalSessionManager) => {
+		trackTerminalManager: (workspaceId: string, workspacePath: string, manager: TerminalSessionManager) => {
 			if (terminalSummaryUnsubscribeByWorkspaceId.has(workspaceId)) {
 				return;
 			}
 			const unsubscribe = manager.onSummary((summary) => {
 				queueTaskSessionSummaryBroadcast(workspaceId, summary);
+				queueWorkspaceUsagePersistence(workspaceId, workspacePath, summary);
 			});
 			terminalSummaryUnsubscribeByWorkspaceId.set(workspaceId, unsubscribe);
 		},
@@ -516,6 +696,7 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 				const previousSummary = previousSummariesByTaskId.get(summary.taskId);
 				previousSummariesByTaskId.set(summary.taskId, summary);
 				queueTaskSessionSummaryBroadcast(workspaceId, summary);
+				queueWorkspaceUsagePersistence(workspaceId, workspacePath, summary);
 				const didCheckpointChange =
 					previousSummary?.latestTurnCheckpoint?.commit !== summary.latestTurnCheckpoint?.commit ||
 					previousSummary?.previousTurnCheckpoint?.commit !== summary.previousTurnCheckpoint?.commit;
@@ -553,11 +734,12 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 		bumpClineSessionContextVersion,
 		broadcastTaskReadyForReview,
 		close: async () => {
-			for (const timer of taskSessionBroadcastTimersByWorkspaceId.values()) {
-				clearTimeout(timer);
-			}
-			taskSessionBroadcastTimersByWorkspaceId.clear();
-			pendingTaskSessionSummariesByWorkspaceId.clear();
+			// ORDER MATTERS. Unsubscribe ALL summary/message listeners FIRST
+			// so a late `manager.onSummary` / `service.onSummary` event cannot
+			// register a new entry in `pendingUsageWritesByKey` AFTER the drain
+			// has snapshotted but BEFORE the trailing `clear()`. Without this
+			// ordering, late writes can be silently dropped — see
+			// `runtime-shutdown-drain.test.ts`.
 			for (const unsubscribe of terminalSummaryUnsubscribeByWorkspaceId.values()) {
 				try {
 					unsubscribe();
@@ -583,6 +765,38 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 				}
 			}
 			clineMessageUnsubscribeByWorkspaceId.clear();
+
+			// Cancel any pending debounced usage timers and capture the latest
+			// payload for synchronous flush. With listeners unsubscribed above,
+			// the snapshot below cannot miss late-fired writes.
+			for (const [key, timer] of usageDebounceTimersByKey.entries()) {
+				clearTimeout(timer);
+				const summary = pendingUsagePayloadByKey.get(key);
+				if (!summary) {
+					continue;
+				}
+				const { workspaceId } = parseUsageKey(key);
+				void performUsageWrite(key, workspaceId, summary);
+			}
+			usageDebounceTimersByKey.clear();
+			pendingUsagePayloadByKey.clear();
+			const writes = Array.from(pendingUsageWritesByKey.values());
+			const results = await Promise.allSettled(writes);
+			for (const result of results) {
+				if (result.status === "rejected") {
+					runtimeLogger.warnOnce("usage.persistence-failed", {
+						stage: "drain",
+						error: result.reason instanceof Error ? result.reason.message : String(result.reason),
+					});
+				}
+			}
+			pendingUsageWritesByKey.clear();
+
+			for (const timer of taskSessionBroadcastTimersByWorkspaceId.values()) {
+				clearTimeout(timer);
+			}
+			taskSessionBroadcastTimersByWorkspaceId.clear();
+			pendingTaskSessionSummariesByWorkspaceId.clear();
 			workspaceMetadataMonitor.close();
 			for (const client of runtimeStateClients) {
 				try {

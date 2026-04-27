@@ -28,7 +28,7 @@ export interface CreateWorkspaceRegistryDependencies {
 	loadRuntimeConfig: (cwd: string) => Promise<RuntimeConfigState>;
 	hasGitRepository: (path: string) => boolean;
 	pathIsDirectory: (path: string) => Promise<boolean>;
-	onTerminalManagerReady?: (workspaceId: string, manager: TerminalSessionManager) => void;
+	onTerminalManagerReady?: (workspaceId: string, workspacePath: string, manager: TerminalSessionManager) => void;
 }
 
 export interface DisposeWorkspaceRegistryOptions {
@@ -209,8 +209,12 @@ export async function createWorkspaceRegistry(deps: CreateWorkspaceRegistryDepen
 		workspacePathsById.set(workspaceId, repoPath);
 	};
 
-	const notifyTerminalManagerReady = (workspaceId: string, manager: TerminalSessionManager): void => {
-		deps.onTerminalManagerReady?.(workspaceId, manager);
+	const notifyTerminalManagerReady = (
+		workspaceId: string,
+		workspacePath: string,
+		manager: TerminalSessionManager,
+	): void => {
+		deps.onTerminalManagerReady?.(workspaceId, workspacePath, manager);
 	};
 
 	const getTerminalManagerForWorkspace = (workspaceId: string): TerminalSessionManager | null => {
@@ -224,13 +228,13 @@ export async function createWorkspaceRegistry(deps: CreateWorkspaceRegistryDepen
 		rememberWorkspace(workspaceId, repoPath);
 		const existing = terminalManagersByWorkspaceId.get(workspaceId);
 		if (existing) {
-			notifyTerminalManagerReady(workspaceId, existing);
+			notifyTerminalManagerReady(workspaceId, repoPath, existing);
 			return existing;
 		}
 		const pending = terminalManagerLoadPromises.get(workspaceId);
 		if (pending) {
 			const loaded = await pending;
-			notifyTerminalManagerReady(workspaceId, loaded);
+			notifyTerminalManagerReady(workspaceId, repoPath, loaded);
 			return loaded;
 		}
 		const loading = (async () => {
@@ -248,7 +252,7 @@ export async function createWorkspaceRegistry(deps: CreateWorkspaceRegistryDepen
 		});
 		terminalManagerLoadPromises.set(workspaceId, loading);
 		const loaded = await loading;
-		notifyTerminalManagerReady(workspaceId, loaded);
+		notifyTerminalManagerReady(workspaceId, repoPath, loaded);
 		return loaded;
 	};
 

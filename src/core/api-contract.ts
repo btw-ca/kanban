@@ -281,6 +281,14 @@ export type RuntimeTaskTurnCheckpoint = z.infer<typeof runtimeTaskTurnCheckpoint
 // so adding them later doesn't require a schema migration. The route-input
 // refinement (in `api-validation.ts`) rejects them on WRITE; this schema
 // accepts them on READ for forward-compat round-tripping.
+//
+// Field-level `.catch(...)` defaults silently recover corrupted payloads
+// to a neutral value. Routing these through `trackedCatch` to emit
+// `usage.schema-corruption` is a planned follow-up — `trackedCatch`'s
+// callback shape (committed in task 3) was speced for Zod 3's
+// `{ error, input }` ctx and needs updating for Zod 4's `{ input, issues }`
+// before it can be wired up here. Whole-entry corruption still surfaces a
+// warn via the per-entry `safeParse` in `readWorkspaceUsage`.
 export const runtimeTaskUsageSchema = z.object({
 	inputTokens: z.number().int().nonnegative().default(0).catch(0),
 	outputTokens: z.number().int().nonnegative().default(0).catch(0),
@@ -310,7 +318,7 @@ export const runtimeTaskSessionSummarySchema = z.object({
 	warningMessage: z.string().nullable().optional(),
 	latestTurnCheckpoint: runtimeTaskTurnCheckpointSchema.nullable().optional(),
 	previousTurnCheckpoint: runtimeTaskTurnCheckpointSchema.nullable().optional(),
-	usage: runtimeTaskUsageSchema.nullable().default(null).catch(null),
+	usage: runtimeTaskUsageSchema.nullable().optional().catch(null),
 });
 export type RuntimeTaskSessionSummary = z.infer<typeof runtimeTaskSessionSummarySchema>;
 

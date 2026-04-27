@@ -411,16 +411,22 @@ async function startServer(): Promise<{
 		loadRuntimeConfig,
 		hasGitRepository,
 		pathIsDirectory,
-		onTerminalManagerReady: (workspaceId, manager) => {
-			runtimeStateHub?.trackTerminalManager(workspaceId, manager);
+		onTerminalManagerReady: (workspaceId, workspacePath, manager) => {
+			runtimeStateHub?.trackTerminalManager(workspaceId, workspacePath, manager);
 		},
 	});
 	runtimeStateHub = createRuntimeStateHub({
 		workspaceRegistry,
 	});
 	const runtimeHub = runtimeStateHub;
-	for (const { workspaceId, terminalManager } of workspaceRegistry.listManagedWorkspaces()) {
-		runtimeHub.trackTerminalManager(workspaceId, terminalManager);
+	for (const { workspaceId, workspacePath, terminalManager } of workspaceRegistry.listManagedWorkspaces()) {
+		// `workspacePath` is populated by `ensureTerminalManagerForWorkspace`
+		// before the manager lands in `terminalManagersByWorkspaceId`; the
+		// nullable type is defensive for types-only consumers.
+		if (workspacePath === null) {
+			continue;
+		}
+		runtimeHub.trackTerminalManager(workspaceId, workspacePath, terminalManager);
 	}
 
 	const disposeTrackedWorkspace = (
@@ -495,6 +501,52 @@ async function startServerWithAutoPortRetry(options: CliOptions): Promise<Awaite
 	}
 }
 
+export interface CreateShutdownHandlerDeps {
+	runtimeShutdown: (options: { skipSessionCleanup: boolean }) => Promise<void>;
+	disposeCliTelemetryService: () => Promise<unknown>;
+	runPendingAutoUpdateOnShutdown: () => void;
+	skipShutdownCleanup: boolean;
+	warn: (message: string) => void;
+}
+
+/**
+ * Build the SIGTERM/SIGINT shutdown handler used by `runMainCommand`.
+ *
+ * This is a factory rather than a top-level export because the handler
+ * closure captures dependencies (`runtimeShutdown`, `disposeCliTelemetryService`,
+ * an `isShuttingDown` flag) that don't exist at module-eval time. A naive
+ * `export const runShutdownHandler = ...` cannot reach those, and lifting
+ * via a hidden module-level mutable would make registration order races
+ * test-fragile. Inline lambdas, conversely, make the graceful-shutdown
+ * drain test impossible — `cli-shutdown-handler.test.ts` instantiates this
+ * factory with mocks and invokes it directly, asserting that
+ * `lockedFileSystem.writeJsonFileAtomic` rename completion happens BEFORE
+ * `process.exit` fires (which a `closeSpy.toHaveBeenCalledBefore(exitSpy)`
+ * assertion alone would not catch — that passes when someone calls
+ * `hub.close()` without `await`).
+ *
+ * Awaits `runtimeShutdown(...)` BEFORE returning so SIGTERM handlers that
+ * exit on resolve see the sidecar drain complete first. Idempotent via
+ * the `isShuttingDown` flag — second invocation resolves instantly.
+ */
+export function createShutdownHandler(deps: CreateShutdownHandlerDeps): () => Promise<void> {
+	let isShuttingDown = false;
+	return async () => {
+		if (isShuttingDown) {
+			return;
+		}
+		isShuttingDown = true;
+		deps.runPendingAutoUpdateOnShutdown();
+		if (deps.skipShutdownCleanup) {
+			deps.warn("Skipping shutdown task cleanup for this instance.");
+		}
+		await deps.runtimeShutdown({
+			skipSessionCleanup: deps.skipShutdownCleanup,
+		});
+		await deps.disposeCliTelemetryService().catch(() => {});
+	};
+}
+
 async function runMainCommand(options: CliOptions, shouldAutoOpenBrowser: boolean): Promise<void> {
 	if (options.host) {
 		setKanbanRuntimeHost(options.host);
@@ -563,22 +615,16 @@ async function runMainCommand(options: CliOptions, shouldAutoOpenBrowser: boolea
 	}
 	console.log("Press Ctrl+C to stop.");
 
-	let isShuttingDown = false;
 	const shutdownIndicator = createShutdownIndicator();
-	const shutdown = async () => {
-		if (isShuttingDown) {
-			return;
-		}
-		isShuttingDown = true;
-		runPendingAutoUpdateOnShutdown();
-		if (options.skipShutdownCleanup) {
-			console.warn("Skipping shutdown task cleanup for this instance.");
-		}
-		await runtime.shutdown({
-			skipSessionCleanup: options.skipShutdownCleanup,
-		});
-		await disposeCliTelemetryService().catch(() => {});
-	};
+	const shutdown = createShutdownHandler({
+		runtimeShutdown: runtime.shutdown,
+		disposeCliTelemetryService,
+		runPendingAutoUpdateOnShutdown,
+		skipShutdownCleanup: options.skipShutdownCleanup,
+		warn: (message) => {
+			console.warn(message);
+		},
+	});
 
 	installGracefulShutdownHandlers({
 		process,

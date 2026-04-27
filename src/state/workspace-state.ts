@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { readFile, realpath, rm } from "node:fs/promises";
+import { readdir, readFile, realpath, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { z } from "zod";
@@ -10,6 +10,7 @@ import {
 	type RuntimeBoardData,
 	type RuntimeGitRepositoryInfo,
 	type RuntimeTaskSessionSummary,
+	type RuntimeTaskUsage,
 	type RuntimeWorkspaceStateResponse,
 	type RuntimeWorkspaceStateSaveRequest,
 	runtimeBoardDataSchema,
@@ -19,6 +20,17 @@ import {
 import { createGitProcessEnv } from "../core/git-process-env";
 import { updateTaskDependencies } from "../core/task-board-mutations";
 import { type LockRequest, lockedFileSystem } from "../fs/locked-file-system";
+import { runtimeLogger } from "../server/runtime-logger";
+import {
+	getUsageWatermarkLockRequest,
+	getUsageWatermarkPath,
+	getUsageWatermarksDir,
+	getWorkspaceUsageLockRequest,
+	isAllowedTaskId,
+	readWorkspaceUsage,
+	recoverUsageFromWatermark,
+	writeWorkspaceUsage,
+} from "./workspace-usage";
 
 const RUNTIME_HOME_PARENT_DIR = ".cline";
 const RUNTIME_HOME_DIR = "kanban";
@@ -307,7 +319,130 @@ export async function loadWorkspaceBoardById(workspaceId: string): Promise<Runti
 async function readWorkspaceSessions(workspaceId: string): Promise<Record<string, RuntimeTaskSessionSummary>> {
 	const sessionsPath = getWorkspaceSessionsPath(workspaceId);
 	const rawSessions = await readJsonFile(sessionsPath);
-	return parsePersistedStateFile(sessionsPath, SESSIONS_FILENAME, rawSessions, workspaceSessionsSchema, {});
+	const sessions = parsePersistedStateFile(sessionsPath, SESSIONS_FILENAME, rawSessions, workspaceSessionsSchema, {});
+	const filtered: Record<string, RuntimeTaskSessionSummary> = {};
+	for (const [taskId, summary] of Object.entries(sessions)) {
+		if (!isAllowedTaskId(taskId)) {
+			runtimeLogger.warnOnce("usage.taskid-rejected", { taskId, source: "sessions.json" });
+			continue;
+		}
+		filtered[taskId] = summary;
+	}
+	return filtered;
+}
+
+/**
+ * Hydrate `summary.usage` for every session. Two-way ordering pinned by
+ * test:
+ *  1. Sidecar entry truthy → sidecar wins (`summary.usage = sidecar[taskId]`).
+ *     This includes a Zod-recovered row where every field fell through
+ *     `runtimeTaskUsageSchema.catch` to its default — the per-entry
+ *     `safeParse` in `readWorkspaceUsage` would have rejected a wholly-
+ *     unrecoverable row already, so a surviving row is treated as
+ *     authoritative.
+ *  2. Sidecar entry missing → consult the watermark via
+ *     {@link recoverUsageFromWatermark}. If the watermark is also
+ *     missing/corrupt/all-zero, `summary.usage` stays `undefined`.
+ *
+ * The orphan-GC write happens INSIDE the sidecar lock so it doesn't race
+ * with concurrent debounced writes from `runtime-state-hub`.
+ */
+/**
+ * Exported for unit tests in `test/runtime/state/workspace-usage.test.ts`
+ * (asymmetric primary/fallback ordering needs to be pinned at the hydration
+ * level, not the helper level — see plan §"Asymmetric primary/fallback
+ * (NOT symmetric)"). Production callers go through `loadWorkspaceState` /
+ * `saveWorkspaceState` / `mutateWorkspaceState`.
+ */
+export async function hydrateSessionUsage(
+	workspaceId: string,
+	sessions: Record<string, RuntimeTaskSessionSummary>,
+): Promise<void> {
+	const sessionTaskIds = new Set(Object.keys(sessions));
+	const usageRecord = await lockedFileSystem.withLock(getWorkspaceUsageLockRequest(workspaceId), async () => {
+		const record = await readWorkspaceUsage(workspaceId);
+		const pruned: Record<string, RuntimeTaskUsage> = {};
+		let didPrune = false;
+		for (const [taskId, entry] of Object.entries(record)) {
+			if (sessionTaskIds.has(taskId)) {
+				pruned[taskId] = entry;
+				continue;
+			}
+			didPrune = true;
+		}
+		if (didPrune) {
+			await writeWorkspaceUsage(workspaceId, pruned);
+		}
+		return pruned;
+	});
+
+	for (const [taskId, summary] of Object.entries(sessions)) {
+		const sidecarEntry = usageRecord[taskId];
+		if (sidecarEntry) {
+			summary.usage = sidecarEntry;
+			continue;
+		}
+		const recovered = await recoverUsageFromWatermark(workspaceId, taskId);
+		if (recovered) {
+			summary.usage = recovered;
+		}
+	}
+
+	await pruneOrphanWatermarks(workspaceId, sessionTaskIds);
+}
+
+/**
+ * Best-effort orphan-GC for `usage-watermarks/<task>.json`. Each watermark
+ * file is independent (one file per task), so there is no cross-task lock
+ * to hold; we acquire each file's lock individually. Failures are
+ * swallowed — the next hydration retries.
+ */
+async function pruneOrphanWatermarks(workspaceId: string, sessionTaskIds: Set<string>): Promise<void> {
+	const dir = getUsageWatermarksDir(workspaceId);
+	let entries: string[];
+	try {
+		entries = await readdir(dir);
+	} catch (error) {
+		if (isNodeErrorWithCode(error, "ENOENT")) {
+			return;
+		}
+		runtimeLogger.warnOnce("usage.watermark-corrupt", {
+			workspaceId,
+			dir,
+			stage: "readdir",
+			error: error instanceof Error ? error.message : String(error),
+		});
+		return;
+	}
+	for (const entry of entries) {
+		if (!entry.endsWith(".json")) {
+			continue;
+		}
+		const taskId = entry.slice(0, -".json".length);
+		if (!isAllowedTaskId(taskId)) {
+			runtimeLogger.warnOnce("usage.taskid-rejected", { taskId, source: "watermark-filename" });
+			continue;
+		}
+		if (sessionTaskIds.has(taskId)) {
+			continue;
+		}
+		const watermarkPath = getUsageWatermarkPath(workspaceId, taskId);
+		try {
+			await lockedFileSystem.withLock(getUsageWatermarkLockRequest(workspaceId, taskId), async () => {
+				await rm(watermarkPath, { force: true });
+			});
+		} catch (error) {
+			// best-effort; next hydration will retry. Surface the failure
+			// once via warnOnce so a stuck lock isn't completely silent —
+			// the most likely cause is `proper-lockfile` contention.
+			runtimeLogger.warnOnce("usage.lock-timeout", {
+				workspaceId,
+				taskId,
+				stage: "watermark-orphan-prune",
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
+	}
 }
 
 async function readWorkspaceMeta(workspaceId: string): Promise<WorkspaceStateMeta> {
@@ -641,6 +776,7 @@ export async function loadWorkspaceState(cwd: string): Promise<RuntimeWorkspaceS
 	const context = await loadWorkspaceContext(cwd);
 	const board = await readWorkspaceBoard(context.workspaceId);
 	const sessions = await readWorkspaceSessions(context.workspaceId);
+	await hydrateSessionUsage(context.workspaceId, sessions);
 	const meta = await readWorkspaceMeta(context.workspaceId);
 	return toWorkspaceStateResponse(context, board, sessions, meta.revision);
 }
@@ -680,6 +816,11 @@ export async function saveWorkspaceState(
 		await lockedFileSystem.writeJsonFileAtomic(metaPath, nextMeta, {
 			lock: null,
 		});
+		// Hydrate `usage` on the response so web-ui save round-trips don't
+		// flicker badges to empty between the save reply and the next live
+		// broadcast. Sidecar reads use a separate lock domain so this does
+		// not extend the directory lock window.
+		await hydrateSessionUsage(context.workspaceId, sessions);
 
 		return toWorkspaceStateResponse(context, board, sessions, nextRevision);
 	});
@@ -735,6 +876,9 @@ export async function mutateWorkspaceState<T>(
 		await lockedFileSystem.writeJsonFileAtomic(getWorkspaceMetaPath(context.workspaceId), nextMeta, {
 			lock: null,
 		});
+		// Hydrate `usage` on the response (see `saveWorkspaceState` for
+		// motivation — same flicker concern on web-ui mutation round-trips).
+		await hydrateSessionUsage(context.workspaceId, nextSessions);
 
 		return {
 			value: mutation.value,
